@@ -8,6 +8,9 @@
     panel: $('#panel-view'),
   };
 
+  for (const el of document.querySelectorAll('[data-server-origin]')) {
+    el.textContent = location.origin;
+  }
   let agentCmd = '';
   let pollTimer = 0;
 
@@ -131,7 +134,7 @@
   async function refreshServers() {
     const seq = ++refreshSeq;
     try {
-      const list = await api('/api/admin/servers');
+      const list = await api('/api/admin/servers?compact=1');
       if (seq === refreshSeq) renderServers(list || []);
     } catch (err) {
       if (/未登录/.test(err.message)) {
@@ -283,8 +286,7 @@
       msg(out, '', '');
       $('#add-form').reset();
       filter = 'all';
-      const host = location.host || '主控地址:<端口>';
-      agentCmd = `./probe-agent -server http://${host} -token ${srv.key} -id ${srv.id}`;
+      agentCmd = `./probe-agent -server ${location.origin} -token ${srv.key} -id ${srv.id}`;
       $('#key-text').textContent = agentCmd;
       $('#key-dialog').showModal();
       refreshServers();

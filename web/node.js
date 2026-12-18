@@ -38,6 +38,7 @@
     mountSummary: $('#mount-summary'),
     rangeTabs: $('#range-tabs'),
     historyEmpty: $('#history-empty'),
+    historyNote: $('#history-note'),
     historyCharts: $('#history-charts'),
     chartMain: $('#chart-main'),
     chartDisk: $('#chart-disk'),
@@ -168,6 +169,11 @@
     } else if (hasData) {
       chips.push(chip(`${fmtAgo(stale)}前上报`, 'chip--warn'));
       chips.push(chip(`最后负载 ${(n.cpu?.load1 ?? 0).toFixed(2)}`));
+    }
+    if (hasData && n.mem?.swap_total != null) {
+      const swap = fmtCapacity({ used: n.mem.swap_used, total: n.mem.swap_total });
+      if (swap) chips.push(chip(`Swap 已用 ${swap}`));
+      else if (n.mem.swap_total === 0) chips.push(chip('Swap 未启用'));
     }
     if (hasData && n.traffic) {
       const t = n.traffic;
@@ -383,6 +389,7 @@
       if (seq !== historySeq) return; // 丢弃过期响应
       if (srvNow > 0) historyNow = srvNow;
       historyPts = Array.isArray(pts) ? pts : [];
+      els.historyNote.hidden = !historyPts.some(p => p.hourly);
       renderCharts();
     } catch (_) {
       /* 忽略单次失败 */

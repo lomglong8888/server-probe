@@ -68,7 +68,8 @@
 
     // 正常采样间隔（考虑服务端降采样的桶宽），超过 1.8 倍视为该时段未统计到数据
     const expected = Math.max(Number(cfg.interval) || 5, rangeSec / HISTORY_MAX_POINTS);
-    const gapLimit = expected * 1.8;
+    // 同一条曲线可包含小时均值与近期采样。只在涉及汇总点时放宽间距。
+    const gapLimit = (a, b) => Math.max(expected, a?.hourly || b?.hourly ? 3600 : 0) * 1.8;
 
     // 按时间间隔切分连续片段，缺口处不连成一条线
     const segments = [];
@@ -76,7 +77,7 @@
     if (hasPoints) {
       let seg = [pts[0]];
       for (let i = 1; i < pts.length; i++) {
-        if (pts[i].t - pts[i - 1].t > gapLimit) {
+        if (pts[i].t - pts[i - 1].t > gapLimit(pts[i - 1], pts[i])) {
           segments.push(seg);
           seg = [pts[i]];
           gaps.push([pts[i - 1].t, pts[i].t]);
@@ -87,8 +88,8 @@
       segments.push(seg);
 
       // 范围起点到首点、末点到范围终点之间的缺失区间
-      if (pts[0].t - t0 > gapLimit) gaps.push([t0, pts[0].t]);
-      if (t1 - lastT > gapLimit) gaps.push([lastT, t1]);
+      if (pts[0].t - t0 > gapLimit(pts[0])) gaps.push([t0, pts[0].t]);
+      if (t1 - lastT > gapLimit(pts[pts.length - 1])) gaps.push([lastT, t1]);
     } else {
       gaps.push([t0, t1]);
     }

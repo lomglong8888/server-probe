@@ -2,6 +2,7 @@
 package master
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -9,6 +10,7 @@ import (
 	"errors"
 	"io/fs"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"regexp"
@@ -28,13 +30,12 @@ const (
 	sidCookie     = "probe_sid"
 	maxLoginFails = 5
 	loginLockTime = time.Minute
+	loginFailTTL  = 10 * time.Minute
 )
 
 // Options 主控配置。
 type Options struct {
 	DatabasePath  string        // SQLite 文件路径（必填）
-	HistoryLimit  int           // 主控内存中每节点保留的历史点数（首页曲线）
-	Retention     time.Duration // 历史采样在数据库中的保留时长（详情页历史）
 	SessionTTL    time.Duration // 管理员登录有效期
 	BootstrapUser string        // 首次启动自动创建的管理员用户名
 	BootstrapPass string        // 首次启动自动创建的管理员密码，为空则网页初始化
@@ -42,6 +43,9 @@ type Options struct {
 
 // Server 主控实例。
 type Server struct {
+	stopCleanup context.CancelFunc
+	workers     sync.WaitGroup
+
 	opt   Options
 	db    *store.Store
 	mu    sync.RWMutex
@@ -51,6 +55,8 @@ type Server struct {
 	// 导致删除完成后又被并发上报写回孤儿数据。锁顺序：writeMu -> mu。
 	writeMu sync.Mutex
 
+	// 单管理员的初始化、身份验证和改密串行执行，防止旧密码验证和会话签发跨越改密。
+	authMu   sync.Mutex
 	sessMu   sync.Mutex
 	sessions map[string]session
 	guard    map[string]*loginEntry
@@ -59,10 +65,6 @@ type Server struct {
 type nodeState struct {
 	Snap     model.Snapshot
 	LastSeen time.Time
-	History  []model.Point
-	prevRx   uint64 // 上一轮的累计网卡计数，用于计算增量
-	prevTx   uint64
-	hasPrev  bool
 }
 
 type session struct {
@@ -77,14 +79,8 @@ type loginEntry struct {
 
 // New 创建主控实例，打开数据库、恢复节点数据并按需初始化管理员。
 func New(opt Options) (*Server, error) {
-	if opt.HistoryLimit <= 0 {
-		opt.HistoryLimit = 720
-	}
 	if opt.SessionTTL <= 0 {
 		opt.SessionTTL = 12 * time.Hour
-	}
-	if opt.Retention <= 0 {
-		opt.Retention = 7 * 24 * time.Hour
 	}
 	if opt.BootstrapUser == "" {
 		opt.BootstrapUser = "admin"
@@ -93,11 +89,11 @@ func New(opt Options) (*Server, error) {
 		return nil, errors.New("必须指定 SQLite 数据文件路径")
 	}
 
-	db, err := store.Open(opt.DatabasePath, opt.Retention)
+	db, err := store.Open(opt.DatabasePath)
 	if err != nil {
 		return nil, err
 	}
-	recs, err := db.LoadAll(opt.HistoryLimit)
+	recs, err := db.LoadAll()
 	if err != nil {
 		db.Close()
 		return nil, err
@@ -111,12 +107,7 @@ func New(opt Options) (*Server, error) {
 		guard:    map[string]*loginEntry{},
 	}
 	for id, r := range recs {
-		st := &nodeState{Snap: r.Snap, LastSeen: r.LastSeen, History: r.History}
-		// 重启后继续用上次的累计计数作为基准，避免漏算或重复计算
-		if r.Snap.Net.RxBytes > 0 || r.Snap.Net.TxBytes > 0 {
-			st.prevRx, st.prevTx, st.hasPrev = r.Snap.Net.RxBytes, r.Snap.Net.TxBytes, true
-		}
-		s.nodes[id] = st
+		s.nodes[id] = &nodeState{Snap: r.Snap, LastSeen: r.LastSeen}
 	}
 
 	if opt.BootstrapPass != "" {
@@ -138,11 +129,31 @@ func New(opt Options) (*Server, error) {
 			log.Printf("已创建管理员账号 %s", opt.BootstrapUser)
 		}
 	}
+	// 离线节点没有新的 Save 调用，也需要继续按时间归档及清理。
+	ctx, cancel := context.WithCancel(context.Background())
+	s.stopCleanup = cancel
+	s.workers.Go(func() {
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-ticker.C:
+				s.expireAuth(now)
+				if err := db.CompactIdle(now); err != nil {
+					log.Printf("归档离线节点采样失败: %v", err)
+				}
+			}
+		}
+	})
 	return s, nil
 }
 
 // Close 释放数据库连接。
 func (s *Server) Close() error {
+	s.stopCleanup()
+	s.workers.Wait()
 	return s.db.Close()
 }
 
@@ -215,13 +226,22 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 	}
 
 	snap.ID = rec.ID
-	s.add(snap)
+	if err := s.add(snap); err != nil {
+		log.Printf("节点 %s 上报写入失败: %v", snap.ID, err)
+		httpErr(w, http.StatusInternalServerError, "保存上报失败")
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) add(snap model.Snapshot) {
+// 调用方持有 writeMu。节点状态只在提交成功后整体替换，读者无需等待 SQLite。
+func (s *Server) add(snap model.Snapshot) error {
 	now := time.Now()
 	snap.Time = now.Unix()
+	s.mu.RLock()
+	prev := s.nodes[snap.ID]
+	s.mu.RUnlock()
+	parts := trafficDelta(prev, &snap, now)
 
 	p := model.Point{
 		T:    snap.Time,
@@ -233,35 +253,93 @@ func (s *Server) add(snap model.Snapshot) {
 		Temp: snap.Temp,
 	}
 
-	var dRx, dTx uint64
+	if err := s.db.Save(snap, p, parts); err != nil {
+		return err
+	}
 	s.mu.Lock()
-	st, ok := s.nodes[snap.ID]
-	if !ok {
-		st = &nodeState{}
-		s.nodes[snap.ID] = st
-	}
-	// 网卡累计计数只增不减；变小说明机器重启，跳过这一次增量
-	if st.hasPrev && snap.Net.RxBytes >= st.prevRx && snap.Net.TxBytes >= st.prevTx {
-		dRx = snap.Net.RxBytes - st.prevRx
-		dTx = snap.Net.TxBytes - st.prevTx
-	}
-	st.prevRx, st.prevTx, st.hasPrev = snap.Net.RxBytes, snap.Net.TxBytes, true
-	st.Snap = snap
-	st.LastSeen = now
-	st.History = append(st.History, p)
-	if len(st.History) > s.opt.HistoryLimit {
-		st.History = append([]model.Point(nil), st.History[len(st.History)-s.opt.HistoryLimit:]...)
-	}
+	s.nodes[snap.ID] = &nodeState{Snap: snap, LastSeen: now}
 	s.mu.Unlock()
+	return nil
+}
 
-	if err := s.db.Save(snap, p); err != nil {
-		log.Printf("写入数据库失败: %v", err)
+// trafficDelta 只比较相同统计范围的有效读数。缺测期间保留基准和时间，随快照一起持久化。
+func trafficDelta(prev *nodeState, snap *model.Snapshot, now time.Time) []store.TrafficSlice {
+	n := &snap.Net
+	n.LastValid = 0 // 基准时间只能来自主控
+	if prev != nil && snap.Uptime > 0 && snap.Uptime < prev.Snap.Uptime {
+		prev = nil // 主机重启
 	}
-	if dRx > 0 || dTx > 0 {
-		if err := s.db.AddTraffic(snap.ID, now.Format("2006-01-02"), dRx, dTx); err != nil {
-			log.Printf("写入流量统计失败: %v", err)
+	if n.Unavailable {
+		*n = model.Net{Unavailable: true}
+	}
+	if prev == nil {
+		return nil
+	}
+
+	old := prev.Snap.Net
+	since := prev.LastSeen
+	if old.Unavailable {
+		if old.LastValid == 0 {
+			return nil
 		}
+		since = time.Unix(old.LastValid, 0)
 	}
+	// 旧版 agent 读不到网卡时只会上报两个零。
+	if n.Unavailable || (n.Scope == "" && n.RxBytes == 0 && n.TxBytes == 0 && (old.RxBytes != 0 || old.TxBytes != 0)) {
+		*n = model.Net{Unavailable: true, LastValid: since.Unix(), Scope: old.Scope,
+			RxBytes: old.RxBytes, TxBytes: old.TxBytes}
+		return nil
+	}
+	if n.Scope != "" && old.Scope != "" && n.Scope != old.Scope {
+		return nil
+	}
+	// 单方向计数回退时，另一方向的增量仍然有效。
+	var rx, tx uint64
+	if n.RxBytes >= old.RxBytes {
+		rx = n.RxBytes - old.RxBytes
+	}
+	if n.TxBytes >= old.TxBytes {
+		tx = n.TxBytes - old.TxBytes
+	}
+	if rx == 0 && tx == 0 {
+		return nil
+	}
+	return splitTrafficByDay(since, now, rx, tx)
+}
+
+// splitTrafficByDay 把 [prev, now] 区间的流量增量按时间占比拆分到各个自然日，
+// 避免主控停机期间累积的流量在恢复时整笔记到恢复当天（跨月同理）。
+// prev 为零（首次上报）或区间非法时退化为整笔记到 now 当天。
+func splitTrafficByDay(prev, now time.Time, rx, tx uint64) []store.TrafficSlice {
+	if prev.IsZero() || !now.After(prev) {
+		return []store.TrafficSlice{{Day: now.Format("2006-01-02"), Rx: rx, Tx: tx}}
+	}
+	prev, now = prev.Local(), now.Local()
+	total := now.Sub(prev).Seconds()
+
+	var out []store.TrafficSlice
+	var gotRx, gotTx uint64
+	var passed float64 // 已累计的秒数，用累计占比求差，保证拆分结果之和等于原值
+	for cur := prev; cur.Before(now); {
+		y, m, d := cur.Date()
+		next := time.Date(y, m, d+1, 0, 0, 0, 0, cur.Location())
+		if next.After(now) {
+			next = now
+		}
+		passed += next.Sub(cur).Seconds()
+		wantRx := uint64(math.Round(float64(rx) * passed / total))
+		wantTx := uint64(math.Round(float64(tx) * passed / total))
+		if wantRx > gotRx || wantTx > gotTx {
+			out = append(out, store.TrafficSlice{
+				Day: cur.Format("2006-01-02"),
+				Rx:  wantRx - gotRx,
+				Tx:  wantTx - gotTx,
+			})
+		}
+		gotRx, gotTx = wantRx, wantTx
+		cur = next
+	}
+	return out
 }
 
 func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
@@ -281,10 +359,8 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		log.Printf("读取30分钟均值失败: %v", aerr)
 	}
 
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
 	views := make([]model.NodeView, 0, len(servers))
+	s.mu.RLock()
 	for _, srv := range servers {
 		v := model.NodeView{
 			Snapshot: model.Snapshot{ID: srv.ID},
@@ -299,6 +375,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		}
 		views = append(views, v)
 	}
+	s.mu.RUnlock()
 	sort.Slice(views, func(i, j int) bool { return views[i].ID < views[j].ID })
 
 	writeJSON(w, map[string]any{"now": now.Unix(), "nodes": views})
@@ -334,7 +411,7 @@ func (s *Server) handleNode(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := time.Now()
-	traffic, terr := s.db.TrafficAll(now.Format("2006-01-02"), now.Format("2006-01"))
+	traffic, terr := s.db.TrafficForNode(id, now)
 	if terr != nil {
 		log.Printf("读取流量统计失败: %v", terr)
 	}
@@ -342,7 +419,7 @@ func (s *Server) handleNode(w http.ResponseWriter, r *http.Request) {
 	v := model.NodeView{
 		Snapshot: model.Snapshot{ID: srv.ID},
 		Name:     srv.Name,
-		Traffic:  traffic[srv.ID],
+		Traffic:  traffic,
 	}
 	s.mu.RLock()
 	if st, ok := s.nodes[srv.ID]; ok {
@@ -365,47 +442,33 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 带 range 参数时从 SQLite 读取指定时间范围并降采样，用于详情页历史曲线
-	if key := r.URL.Query().Get("range"); key != "" {
-		dur, ok := historyRanges[key]
-		if !ok {
-			httpErr(w, http.StatusBadRequest, "不支持的时间范围")
-			return
-		}
-		if _, err := s.db.GetServer(id); errors.Is(err, store.ErrNotFound) {
-			httpErr(w, http.StatusNotFound, "节点未注册")
-			return
-		} else if err != nil {
-			httpErr(w, http.StatusInternalServerError, "读取节点失败")
-			return
-		}
-		now := time.Now().Unix()
-		pts, err := s.db.History(id, now-int64(dur.Seconds()), now, 480)
-		if err != nil {
-			httpErr(w, http.StatusInternalServerError, "读取历史失败")
-			return
-		}
-		// 前端用该时间戳作为时间轴右端，避免客户端时钟偏差影响缺口判断
-		w.Header().Set("X-Server-Now", strconv.FormatInt(now, 10))
-		writeJSON(w, pts)
+	key := r.URL.Query().Get("range")
+	dur, ok := historyRanges[key]
+	if key != "" && !ok {
+		httpErr(w, http.StatusBadRequest, "不支持的时间范围")
+		return
+	}
+	if _, err := s.db.GetServer(id); errors.Is(err, store.ErrNotFound) {
+		httpErr(w, http.StatusNotFound, "节点未注册")
+		return
+	} else if err != nil {
+		httpErr(w, http.StatusInternalServerError, "读取节点失败")
 		return
 	}
 
-	// 无 range 参数：返回内存中最近的历史点，供首页曲线轮询
-	s.mu.RLock()
-	st, ok := s.nodes[id]
 	var pts []model.Point
-	if ok {
-		pts = append(pts, st.History...)
+	var err error
+	if key == "" {
+		// 兼容未指定时间范围的请求，直接查询最近的原始采样。
+		pts, err = s.db.RecentHistory(id)
+	} else {
+		now := time.Now().Unix()
+		pts, err = s.db.History(id, now-int64(dur.Seconds()), now, 480)
+		// 前端以主控时间作为曲线右端，避免客户端时钟偏差影响缺口判断。
+		w.Header().Set("X-Server-Now", strconv.FormatInt(now, 10))
 	}
-	s.mu.RUnlock()
-
-	if !ok {
-		if _, err := s.db.GetServer(id); errors.Is(err, store.ErrNotFound) {
-			httpErr(w, http.StatusNotFound, "节点未注册")
-			return
-		}
-		writeJSON(w, []model.Point{})
+	if err != nil {
+		httpErr(w, http.StatusInternalServerError, "读取历史失败")
 		return
 	}
 	writeJSON(w, pts)
@@ -505,14 +568,23 @@ func (s *Server) newSession(user string) string {
 
 	s.sessMu.Lock()
 	s.sessions[sid] = session{user: user, exp: time.Now().Add(s.opt.SessionTTL)}
-	// 顺手清理过期会话
+	s.sessMu.Unlock()
+	return sid
+}
+
+func (s *Server) expireAuth(now time.Time) {
+	s.sessMu.Lock()
+	defer s.sessMu.Unlock()
 	for k, v := range s.sessions {
-		if time.Now().After(v.exp) {
+		if !now.Before(v.exp) {
 			delete(s.sessions, k)
 		}
 	}
-	s.sessMu.Unlock()
-	return sid
+	for ip, e := range s.guard {
+		if !now.Before(e.until) {
+			delete(s.guard, ip)
+		}
+	}
 }
 
 func (s *Server) requireAdmin(h func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
@@ -534,7 +606,7 @@ func (s *Server) allowLogin(ip string) bool {
 		return true
 	}
 	if time.Now().Before(e.until) {
-		return false
+		return e.fails < maxLoginFails
 	}
 	delete(s.guard, ip)
 	return true
@@ -549,9 +621,9 @@ func (s *Server) noteLoginFail(ip string) {
 		s.guard[ip] = e
 	}
 	e.fails++
+	e.until = time.Now().Add(loginFailTTL)
 	if e.fails >= maxLoginFails {
 		e.until = time.Now().Add(loginLockTime)
-		e.fails = 0
 	}
 }
 
@@ -574,6 +646,16 @@ func (s *Server) handleAdminSetup(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, http.StatusMethodNotAllowed, "只支持 POST")
 		return
 	}
+	var body struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil {
+		httpErr(w, http.StatusBadRequest, "请求体解析失败")
+		return
+	}
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
 	adm, err := s.db.Admin()
 	if err != nil {
 		httpErr(w, http.StatusInternalServerError, "读取管理员失败")
@@ -581,15 +663,6 @@ func (s *Server) handleAdminSetup(w http.ResponseWriter, r *http.Request) {
 	}
 	if adm != nil {
 		httpErr(w, http.StatusConflict, "管理员已初始化")
-		return
-	}
-
-	var body struct {
-		Username string `json:"username"`
-		Password string `json:"password"`
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil {
-		httpErr(w, http.StatusBadRequest, "请求体解析失败")
 		return
 	}
 	body.Username = strings.TrimSpace(body.Username)
@@ -618,18 +691,19 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, http.StatusMethodNotAllowed, "只支持 POST")
 		return
 	}
-	ip := clientIP(r)
-	if !s.allowLogin(ip) {
-		httpErr(w, http.StatusTooManyRequests, "登录失败次数过多，请稍后再试")
-		return
-	}
-
 	var body struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil {
 		httpErr(w, http.StatusBadRequest, "请求体解析失败")
+		return
+	}
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	ip := clientIP(r)
+	if !s.allowLogin(ip) {
+		httpErr(w, http.StatusTooManyRequests, "登录失败次数过多，请稍后再试")
 		return
 	}
 	adm, err := s.db.Admin()
@@ -647,6 +721,9 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, http.StatusUnauthorized, "用户名或密码错误")
 		return
 	}
+	s.sessMu.Lock()
+	delete(s.guard, ip)
+	s.sessMu.Unlock()
 	s.dropCookiesAndLogin(w, adm.Username)
 }
 
@@ -690,6 +767,12 @@ func (s *Server) handleAdminPassword(w http.ResponseWriter, r *http.Request, use
 		httpErr(w, http.StatusBadRequest, "请求体解析失败")
 		return
 	}
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	if _, ok := s.sessionUser(r); !ok {
+		httpErr(w, http.StatusUnauthorized, "未登录或登录已过期")
+		return
+	}
 	adm, err := s.db.Admin()
 	if err != nil || adm == nil {
 		httpErr(w, http.StatusInternalServerError, "读取管理员失败")
@@ -712,6 +795,15 @@ func (s *Server) handleAdminPassword(w http.ResponseWriter, r *http.Request, use
 		httpErr(w, http.StatusInternalServerError, "保存密码失败")
 		return
 	}
+	// 保留发起改密的会话，撤销其他设备的全部登录。
+	current, _ := r.Cookie(sidCookie)
+	s.sessMu.Lock()
+	for sid := range s.sessions {
+		if current == nil || sid != current.Value {
+			delete(s.sessions, sid)
+		}
+	}
+	s.sessMu.Unlock()
 	log.Printf("管理员 %s 修改了密码", user)
 	writeJSON(w, map[string]string{"ok": "密码已更新"})
 }
@@ -719,17 +811,21 @@ func (s *Server) handleAdminPassword(w http.ResponseWriter, r *http.Request, use
 /* ---------------- 服务器管理 ---------------- */
 
 type adminServer struct {
-	ID        string        `json:"id"`
-	Name      string        `json:"name"`
-	Key       string        `json:"key"`
-	CreatedAt int64         `json:"created_at"`
-	Online    bool          `json:"online"`
-	LastSeen  int64         `json:"last_seen"`
-	Host      string        `json:"host"`
-	OS        string        `json:"os"`
-	CPU       float64       `json:"cpu"`
-	Mem       float64       `json:"mem"`
-	Traffic   model.Traffic `json:"traffic"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Key       string `json:"key"`
+	CreatedAt int64  `json:"created_at"`
+	Online    bool   `json:"online"`
+	LastSeen  int64  `json:"last_seen"`
+	Host      string `json:"host"`
+	OS        string `json:"os"`
+	*adminMetrics
+}
+
+type adminMetrics struct {
+	CPU     float64       `json:"cpu"`
+	Mem     float64       `json:"mem"`
+	Traffic model.Traffic `json:"traffic"`
 }
 
 var idPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
@@ -743,24 +839,33 @@ func (s *Server) handleAdminServers(w http.ResponseWriter, r *http.Request, _ st
 			return
 		}
 		now := time.Now()
-		traffic, terr := s.db.TrafficAll(now.Format("2006-01-02"), now.Format("2006-01"))
-		if terr != nil {
-			log.Printf("读取流量统计失败: %v", terr)
+		// 后台列表只展示基础信息。保留完整响应供旧客户端使用。
+		compact := r.URL.Query().Get("compact") == "1"
+		var traffic map[string]model.Traffic
+		if !compact {
+			traffic, err = s.db.TrafficAll(now.Format("2006-01-02"), now.Format("2006-01"))
+			if err != nil {
+				log.Printf("读取流量统计失败: %v", err)
+			}
 		}
 		out := make([]adminServer, 0, len(servers))
 		s.mu.RLock()
 		for _, srv := range servers {
 			item := adminServer{
 				ID: srv.ID, Name: srv.Name, Key: srv.Key, CreatedAt: srv.CreatedAt,
-				Traffic: traffic[srv.ID],
+			}
+			if !compact {
+				item.adminMetrics = &adminMetrics{Traffic: traffic[srv.ID]}
 			}
 			if st, ok := s.nodes[srv.ID]; ok {
 				item.Online = online(st, now)
 				item.LastSeen = st.LastSeen.Unix()
 				item.Host = st.Snap.Host.Name
 				item.OS = st.Snap.Host.OS
-				item.CPU = st.Snap.CPU.Percent
-				item.Mem = st.Snap.Mem.Percent
+				if !compact {
+					item.CPU = st.Snap.CPU.Percent
+					item.Mem = st.Snap.Mem.Percent
+				}
 			}
 			out = append(out, item)
 		}
@@ -799,7 +904,7 @@ func (s *Server) handleAdminServers(w http.ResponseWriter, r *http.Request, _ st
 		}
 		log.Printf("管理员添加服务器 %s(%s)", name, id)
 		writeJSONStatus(w, http.StatusCreated, adminServer{
-			ID: id, Name: name, Key: key, CreatedAt: time.Now().Unix(),
+			ID: id, Name: name, Key: key, CreatedAt: time.Now().Unix(), adminMetrics: &adminMetrics{},
 		})
 
 	default:

@@ -2,6 +2,8 @@
 package proc
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"math"
 	"os"
 	"path/filepath"
@@ -24,7 +26,7 @@ type cpuTimes struct {
 type raw struct {
 	at       time.Time
 	cpu      cpuTimes // 仅总体占用
-	rx, tx   uint64
+	net      model.Net
 	ioR, ioW uint64
 }
 
@@ -127,13 +129,15 @@ func (c *Collector) Collect() model.Snapshot {
 	}
 
 	// 网络与磁盘 IO 速率
+	s.Net = cur.net
 	if elapsed > 0 {
-		s.Net.RxRate = round(rate(c.prev.rx, cur.rx, elapsed), 1)
-		s.Net.TxRate = round(rate(c.prev.tx, cur.tx, elapsed), 1)
+		if !cur.net.Unavailable && !c.prev.net.Unavailable && cur.net.Scope == c.prev.net.Scope {
+			s.Net.RxRate = round(rate(c.prev.net.RxBytes, cur.net.RxBytes, elapsed), 1)
+			s.Net.TxRate = round(rate(c.prev.net.TxBytes, cur.net.TxBytes, elapsed), 1)
+		}
 		s.IO.ReadRate = round(rate(c.prev.ioR, cur.ioR, elapsed), 1)
 		s.IO.WriteRate = round(rate(c.prev.ioW, cur.ioW, elapsed), 1)
 	}
-	s.Net.RxBytes, s.Net.TxBytes = cur.rx, cur.tx
 	s.IO.ReadBytes, s.IO.WriteBytes = cur.ioR, cur.ioW
 
 	s.Uptime = readUptime()
@@ -146,7 +150,7 @@ func (c *Collector) Collect() model.Snapshot {
 func readRaw(ifaces map[string]bool) raw {
 	r := raw{at: time.Now()}
 	r.cpu = readCPU()
-	r.rx, r.tx = readNet(ifaces)
+	r.net = parseNet(readLines("/proc/net/dev"), ifaces)
 	r.ioR, r.ioW = readDiskIO()
 	return r
 }
@@ -197,30 +201,37 @@ func readCPU() cpuTimes {
 	return cpuTimes{}
 }
 
-// readNet 累计网卡收发字节数：ifaces 为空时统计全部网卡（跳过 lo）。
-func readNet(ifaces map[string]bool) (rx, tx uint64) {
-	for _, line := range readLines("/proc/net/dev") {
-		idx := strings.Index(line, ":")
-		if idx < 0 {
+// parseNet 区分合法的零计数和采集失败。指定多张网卡时，部分缺失也不能拿小计与旧总量比较。
+func parseNet(lines []string, ifaces map[string]bool) model.Net {
+	var n model.Net
+	var names []string
+	for _, line := range lines {
+		name, rest, ok := strings.Cut(line, ":")
+		name = strings.TrimSpace(name)
+		if !ok || name == "" || name == "lo" || (ifaces != nil && !ifaces[name]) {
 			continue
 		}
-		name := strings.TrimSpace(line[:idx])
-		if name == "lo" || name == "" {
-			continue
-		}
-		if ifaces != nil && !ifaces[name] {
-			continue
-		}
-		f := strings.Fields(line[idx+1:])
+		f := strings.Fields(rest)
 		if len(f) < 9 {
-			continue
+			return model.Net{Unavailable: true}
 		}
-		r, _ := strconv.ParseUint(f[0], 10, 64)
-		t, _ := strconv.ParseUint(f[8], 10, 64)
-		rx += r
-		tx += t
+		rx, rxErr := strconv.ParseUint(f[0], 10, 64)
+		tx, txErr := strconv.ParseUint(f[8], 10, 64)
+		if rxErr != nil || txErr != nil {
+			return model.Net{Unavailable: true}
+		}
+		names = append(names, name)
+		n.RxBytes += rx
+		n.TxBytes += tx
 	}
-	return
+	if len(names) == 0 || (ifaces != nil && len(names) != len(ifaces)) {
+		return model.Net{Unavailable: true}
+	}
+	// 网卡顺序变化不影响指纹，也无需公开接口名称。
+	sort.Strings(names)
+	sum := sha256.Sum256([]byte(strings.Join(names, "\x00")))
+	n.Scope = hex.EncodeToString(sum[:8])
+	return n
 }
 
 var diskName = regexp.MustCompile(`^(sd[a-z]+|vd[a-z]+|hd[a-z]+|nvme\d+n\d+|mmcblk\d+|md\d+)$`)

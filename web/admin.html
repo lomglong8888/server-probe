@@ -156,9 +156,9 @@
       <section class="panel panel--wide">
         <h2 class="panel__title">agent 启动参数</h2>
         <p class="panel__desc">在目标服务器上启动探针的常用参数，密钥可在上方服务器列表中点击复制。</p>
-        <code class="args-cmd">./probe-agent -server http://&lt;主控IP&gt;:&lt;端口&gt; -token &lt;节点密钥&gt; -id &lt;节点ID&gt; [-interval 5s] [-iface eth0,eth1] [-insecure]</code>
+        <code class="args-cmd">./probe-agent -server <span data-server-origin>主控地址</span> -token &lt;节点密钥&gt; -id &lt;节点ID&gt; [-interval 5s] [-iface eth0,eth1] [-insecure]</code>
         <div class="args-list">
-          <div class="args"><code>-server</code><span>主控上报地址，形如 <code>http://127.0.0.1:&lt;端口&gt;</code>，自动拼接 <code>/api/report</code></span></div>
+          <div class="args"><code>-server</code><span>主控上报地址，当前为 <code data-server-origin>主控地址</code>，自动拼接 <code>/api/report</code></span></div>
           <div class="args"><code>-token</code><span>后台为该节点生成的专属密钥（必填）</span></div>
           <div class="args"><code>-id</code><span>节点 ID，默认使用主机名，需与后台登记一致</span></div>
           <div class="args"><code>-interval</code><span>采集与上报间隔，默认 <code>5s</code>，最小 <code>1s</code></span></div>

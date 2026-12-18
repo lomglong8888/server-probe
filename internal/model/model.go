@@ -48,10 +48,13 @@ type Disk struct {
 
 // Net 网卡流量，Bytes 为累计值，Rate 为字节/秒。
 type Net struct {
-	RxBytes uint64  `json:"rx_bytes"`
-	TxBytes uint64  `json:"tx_bytes"`
-	RxRate  float64 `json:"rx_rate"`
-	TxRate  float64 `json:"tx_rate"`
+	Scope       string  `json:"scope,omitempty"`       // 统计网卡集合的指纹，旧版 agent 留空
+	Unavailable bool    `json:"unavailable,omitempty"` // 采集失败，累计值沿用最近一次有效读数
+	LastValid   int64   `json:"last_valid,omitempty"`  // 仅缺测时由主控记录基准时间
+	RxBytes     uint64  `json:"rx_bytes"`
+	TxBytes     uint64  `json:"tx_bytes"`
+	RxRate      float64 `json:"rx_rate"`
+	TxRate      float64 `json:"tx_rate"`
 }
 
 // IO 磁盘读写，Bytes 为累计值，Rate 为字节/秒。
@@ -80,13 +83,14 @@ type Snapshot struct {
 
 // Point 历史曲线上的一个采样点。
 type Point struct {
-	T    int64   `json:"t"`
-	CPU  float64 `json:"cpu"`
-	Mem  float64 `json:"mem"`
-	Disk float64 `json:"disk"`
-	Rx   float64 `json:"rx"`
-	Tx   float64 `json:"tx"`
-	Temp float64 `json:"temp"`
+	T      int64   `json:"t"`
+	CPU    float64 `json:"cpu"`
+	Mem    float64 `json:"mem"`
+	Disk   float64 `json:"disk"`
+	Rx     float64 `json:"rx"`
+	Tx     float64 `json:"tx"`
+	Temp   float64 `json:"temp"`
+	Hourly bool    `json:"hourly,omitempty"` // 该点含小时汇总数据
 }
 
 // DailyTraffic 单日流量累计，单位字节。

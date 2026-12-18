@@ -37,14 +37,12 @@ type Admin struct {
 type Record struct {
 	Snap     model.Snapshot
 	LastSeen time.Time
-	History  []model.Point
 }
 
 // Store 封装 SQLite 读写。
 type Store struct {
-	db        *sql.DB
-	retention time.Duration // 历史采样在数据库中的保留时长
-	mu        sync.Mutex
+	db *sql.DB
+	mu sync.Mutex
 }
 
 const schema = `
@@ -80,6 +78,20 @@ CREATE TABLE IF NOT EXISTS samples (
   temp    REAL NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_samples_node_ts ON samples (node_id, ts DESC);
+CREATE TABLE IF NOT EXISTS samples_hourly (
+  node_id TEXT NOT NULL,
+  hour INTEGER NOT NULL,
+  n INTEGER NOT NULL,
+  ts_sum INTEGER NOT NULL,
+  cpu_sum REAL NOT NULL,
+  mem_sum REAL NOT NULL,
+  disk_sum REAL NOT NULL,
+  rx_sum REAL NOT NULL,
+  tx_sum REAL NOT NULL,
+  temp_sum REAL NOT NULL,
+  temp_n INTEGER NOT NULL,
+  PRIMARY KEY (node_id, hour)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS traffic_daily (
   node_id TEXT NOT NULL,
   day     TEXT NOT NULL,
@@ -108,18 +120,19 @@ const (
 	monthlyRetentionMonths = 12
 )
 
+// 从月初回推，避免 31 日落到没有 31 日的月份后溢出到下个月。
+func monthStart(now time.Time, months int) string {
+	return time.Date(now.Year(), now.Month()-time.Month(months-1), 1, 0, 0, 0, 0, time.UTC).Format("2006-01")
+}
+
 // trafficCutoffs 返回每日/每月流量的清理边界（早于边界的记录会被删除）。
 func trafficCutoffs(now time.Time) (dailyCutoff, monthlyCutoff string) {
 	return now.AddDate(0, 0, -(dailyRetentionDays - 1)).Format("2006-01-02"),
-		now.AddDate(0, -(monthlyRetentionMonths - 1), 0).Format("2006-01")
+		monthStart(now, monthlyRetentionMonths)
 }
 
 // Open 打开（或创建）数据库并初始化表结构。
-// retention 为历史采样在数据库中的保留时长，超期采样会被清理。
-func Open(path string, retention time.Duration) (*Store, error) {
-	if retention <= 0 {
-		retention = 7 * 24 * time.Hour
-	}
+func Open(path string) (*Store, error) {
 	if dir := filepath.Dir(path); dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return nil, err
@@ -166,11 +179,11 @@ func Open(path string, retention time.Duration) (*Store, error) {
 	}
 
 	now := time.Now()
-	// 启动时清理超过保留期的历史采样
-	cutoff := now.Add(-retention).Unix()
-	if _, err := db.Exec(`DELETE FROM samples WHERE ts < ?`, cutoff); err != nil {
+	// 升级及重启时先汇总已有采样，再加载节点历史。
+	store := &Store{db: db}
+	if err := store.compactAll(now); err != nil {
 		db.Close()
-		return nil, fmt.Errorf("清理历史采样: %w", err)
+		return nil, fmt.Errorf("汇总历史采样: %w", err)
 	}
 	// 清理超期的每日 / 每月流量记录（累计表不清零）
 	dailyCutoff, monthlyCutoff := trafficCutoffs(now)
@@ -183,7 +196,7 @@ func Open(path string, retention time.Duration) (*Store, error) {
 		return nil, fmt.Errorf("清理每月流量: %w", err)
 	}
 
-	return &Store{db: db, retention: retention}, nil
+	return store, nil
 }
 
 // ensureTempColumn 为旧数据库的 samples 表补充温度列，已存在时直接返回。
@@ -222,8 +235,8 @@ func ensureTempColumn(db *sql.DB) error {
 	return nil
 }
 
-// Save 写入节点最新快照与一个采样点，并按保留时长清理过期历史。
-func (s *Store) Save(snap model.Snapshot, p model.Point) error {
+// Save 在同一事务中提交计数基准、采样、历史归档和流量增量。
+func (s *Store) Save(snap model.Snapshot, p model.Point, parts []TrafficSlice) error {
 	raw, err := json.Marshal(snap)
 	if err != nil {
 		return err
@@ -253,22 +266,19 @@ func (s *Store) Save(snap model.Snapshot, p model.Point) error {
 		return err
 	}
 
-	// 按保留时长裁剪：超过 retention 的采样直接删除
-	cutoff := p.T - int64(s.retention.Seconds())
-	if _, err := tx.Exec(
-		`DELETE FROM samples WHERE node_id = ? AND ts < ?`, snap.ID, cutoff,
-	); err != nil {
+	if err := compactNode(tx, snap.ID, p.T); err != nil {
 		return err
 	}
-
+	if len(parts) > 0 {
+		if err := addTraffic(tx, snap.ID, parts, time.Unix(p.T, 0)); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
 }
 
-// LoadAll 读取全部节点的最新快照，并加载每个节点最近 limit 个采样点到内存。
-func (s *Store) LoadAll(limit int) (map[string]*Record, error) {
-	if limit <= 0 {
-		limit = 720
-	}
+// LoadAll 仅恢复各节点的最新快照和上报时间。
+func (s *Store) LoadAll() (map[string]*Record, error) {
 	out := map[string]*Record{}
 
 	rows, err := s.db.Query(`SELECT id, snapshot, last_seen FROM nodes`)
@@ -293,66 +303,7 @@ func (s *Store) LoadAll(limit int) (map[string]*Record, error) {
 		return nil, err
 	}
 
-	for id, rec := range out {
-		hrows, err := s.db.Query(
-			`SELECT ts, cpu, mem, disk, rx, tx, temp FROM (
-			   SELECT ts, cpu, mem, disk, rx, tx, temp FROM samples
-			    WHERE node_id = ? ORDER BY ts DESC LIMIT ?
-			 ) ORDER BY ts ASC`, id, limit)
-		if err != nil {
-			return nil, err
-		}
-		for hrows.Next() {
-			var p model.Point
-			if err := hrows.Scan(&p.T, &p.CPU, &p.Mem, &p.Disk, &p.Rx, &p.Tx, &p.Temp); err != nil {
-				hrows.Close()
-				return nil, err
-			}
-			rec.History = append(rec.History, p)
-		}
-		if err := hrows.Err(); err != nil {
-			hrows.Close()
-			return nil, err
-		}
-		hrows.Close()
-	}
 	return out, nil
-}
-
-// History 按时间范围查询历史采样，并在点数超过 maxPoints 时按桶取平均降采样。
-func (s *Store) History(nodeID string, from, to int64, maxPoints int) ([]model.Point, error) {
-	if maxPoints <= 0 {
-		maxPoints = 480
-	}
-	if to <= from {
-		return nil, nil
-	}
-	// 桶宽按整秒取整，至少 1 秒；用绝对时间戳整除分桶
-	bucket := (to - from) / int64(maxPoints)
-	if bucket < 1 {
-		bucket = 1
-	}
-
-	rows, err := s.db.Query(
-		`SELECT CAST(AVG(ts) AS INTEGER), AVG(cpu), AVG(mem), AVG(disk), AVG(rx), AVG(tx), AVG(temp)
-		   FROM samples
-		  WHERE node_id = ? AND ts >= ? AND ts <= ?
-		  GROUP BY ts / ?
-		  ORDER BY 1`, nodeID, from, to, bucket)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	out := []model.Point{}
-	for rows.Next() {
-		var p model.Point
-		if err := rows.Scan(&p.T, &p.CPU, &p.Mem, &p.Disk, &p.Rx, &p.Tx, &p.Temp); err != nil {
-			return nil, err
-		}
-		out = append(out, p)
-	}
-	return out, rows.Err()
 }
 
 // TrafficDaily 查询某节点最近 days 天的流量记录（按日期升序）。
@@ -387,13 +338,10 @@ func (s *Store) TrafficDaily(nodeID string, days int) ([]model.DailyTraffic, err
 
 // TrafficMonthly 按月汇总某节点最近 months 个月的流量（按月份升序，最多 12 个月）。
 func (s *Store) TrafficMonthly(nodeID string, months int) ([]model.MonthlyTraffic, error) {
-	if months <= 0 {
-		months = 12
+	if months <= 0 || months > monthlyRetentionMonths {
+		months = monthlyRetentionMonths
 	}
-	if months > 12 {
-		months = 12
-	}
-	from := time.Now().AddDate(0, -(months - 1), 0).Format("2006-01")
+	from := monthStart(time.Now(), months)
 	rows, err := s.db.Query(
 		`SELECT month, rx, tx FROM traffic_monthly
 		  WHERE node_id = ? AND month >= ? ORDER BY month`, nodeID, from)
@@ -427,6 +375,9 @@ func (s *Store) DeleteNode(id string) error {
 	defer tx.Rollback()
 
 	if _, err := tx.Exec(`DELETE FROM samples WHERE node_id = ?`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM samples_hourly WHERE node_id = ?`, id); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM nodes WHERE id = ?`, id); err != nil {
@@ -463,6 +414,7 @@ func (s *Store) DeleteServer(id string) error {
 		`DELETE FROM servers WHERE id = ?`,
 		`DELETE FROM nodes WHERE id = ?`,
 		`DELETE FROM samples WHERE node_id = ?`,
+		`DELETE FROM samples_hourly WHERE node_id = ?`,
 		`DELETE FROM traffic_daily WHERE node_id = ?`,
 		`DELETE FROM traffic_monthly WHERE node_id = ?`,
 		`DELETE FROM traffic_total WHERE node_id = ?`,
@@ -570,10 +522,10 @@ func (s *Store) SaveSetting(key, value string) error {
 // 使用 (node_id, ts) 索引逐节点范围扫描，只关注仍在白名单中的节点。
 func (s *Store) AveragesAll(since int64) (map[string]model.Averages, error) {
 	rows, err := s.db.Query(
-		`SELECT sm.node_id, AVG(sm.cpu), AVG(sm.mem), AVG(sm.disk)
+		`SELECT s.id, AVG(sm.cpu), AVG(sm.mem), AVG(sm.disk)
 		   FROM servers s
 		   JOIN samples sm ON sm.node_id = s.id AND sm.ts >= ?
-		  GROUP BY sm.node_id`, since)
+		  GROUP BY s.id`, since)
 	if err != nil {
 		return nil, err
 	}
@@ -591,108 +543,104 @@ func (s *Store) AveragesAll(since int64) (map[string]model.Averages, error) {
 	return out, rows.Err()
 }
 
-// AddTraffic 累加某节点某天的入/出流量，同时维护月表与永不清零的累计表，
-// 并清理超过保留期的每日（30 天）/ 每月（12 个月）记录。
-func (s *Store) AddTraffic(nodeID, day string, rx, tx uint64) error {
-	month := day
-	if len(month) > 7 {
-		month = month[:7]
+// TrafficSlice 表示某一天的入/出流量增量（day 形如 2026-01-02）。
+// 一次上报的增量可能跨越多个自然日，主控按时间占比拆成多条后一起写入。
+type TrafficSlice struct {
+	Day string
+	Rx  uint64
+	Tx  uint64
+}
+
+// addTraffic 由 Save 调用，与当前上报共用事务和时间边界。
+func addTraffic(txDB *sql.Tx, nodeID string, parts []TrafficSlice, now time.Time) error {
+	dailyCutoff, monthlyCutoff := trafficCutoffs(now)
+
+	var totalRx, totalTx uint64
+	for _, p := range parts {
+		if p.Rx == 0 && p.Tx == 0 {
+			continue
+		}
+		month := p.Day
+		if len(month) > 7 {
+			month = month[:7]
+		}
+		stmts := []struct {
+			query string
+			args  []any
+		}{
+			{`INSERT INTO traffic_daily (node_id, day, rx, tx) VALUES (?, ?, ?, ?)
+			   ON CONFLICT(node_id, day) DO UPDATE SET rx = rx + excluded.rx, tx = tx + excluded.tx`,
+				[]any{nodeID, p.Day, int64(p.Rx), int64(p.Tx)}},
+			{`INSERT INTO traffic_monthly (node_id, month, rx, tx) VALUES (?, ?, ?, ?)
+			   ON CONFLICT(node_id, month) DO UPDATE SET rx = rx + excluded.rx, tx = tx + excluded.tx`,
+				[]any{nodeID, month, int64(p.Rx), int64(p.Tx)}},
+		}
+		for _, st := range stmts {
+			if _, err := txDB.Exec(st.query, st.args...); err != nil {
+				return err
+			}
+		}
+		totalRx += p.Rx
+		totalTx += p.Tx
 	}
-	dailyCutoff, monthlyCutoff := trafficCutoffs(time.Now())
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	txDB, err := s.db.Begin()
-	if err != nil {
-		return err
+	if totalRx > 0 || totalTx > 0 {
+		if _, err := txDB.Exec(
+			`INSERT INTO traffic_total (node_id, rx, tx) VALUES (?, ?, ?)
+			   ON CONFLICT(node_id) DO UPDATE SET rx = rx + excluded.rx, tx = tx + excluded.tx`,
+			nodeID, int64(totalRx), int64(totalTx)); err != nil {
+			return err
+		}
 	}
-	defer txDB.Rollback()
 
-	stmts := []struct {
+	for _, st := range []struct {
 		query string
 		args  []any
 	}{
-		{`INSERT INTO traffic_daily (node_id, day, rx, tx) VALUES (?, ?, ?, ?)
-		   ON CONFLICT(node_id, day) DO UPDATE SET rx = rx + excluded.rx, tx = tx + excluded.tx`,
-			[]any{nodeID, day, int64(rx), int64(tx)}},
-		{`INSERT INTO traffic_monthly (node_id, month, rx, tx) VALUES (?, ?, ?, ?)
-		   ON CONFLICT(node_id, month) DO UPDATE SET rx = rx + excluded.rx, tx = tx + excluded.tx`,
-			[]any{nodeID, month, int64(rx), int64(tx)}},
-		{`INSERT INTO traffic_total (node_id, rx, tx) VALUES (?, ?, ?)
-		   ON CONFLICT(node_id) DO UPDATE SET rx = rx + excluded.rx, tx = tx + excluded.tx`,
-			[]any{nodeID, int64(rx), int64(tx)}},
-		{`DELETE FROM traffic_daily WHERE node_id = ? AND day < ?`,
-			[]any{nodeID, dailyCutoff}},
-		{`DELETE FROM traffic_monthly WHERE node_id = ? AND month < ?`,
-			[]any{nodeID, monthlyCutoff}},
-	}
-	for _, st := range stmts {
+		{`DELETE FROM traffic_daily WHERE node_id = ? AND day < ?`, []any{nodeID, dailyCutoff}},
+		{`DELETE FROM traffic_monthly WHERE node_id = ? AND month < ?`, []any{nodeID, monthlyCutoff}},
+	} {
 		if _, err := txDB.Exec(st.query, st.args...); err != nil {
 			return err
 		}
 	}
-	return txDB.Commit()
+	return nil
 }
 
-// TrafficAll 按节点汇总今日/本月/累计流量，today 形如 2026-12-17，month 形如 2026-12。
-// 今日取自 traffic_daily，本月取自 traffic_monthly，累计取自永不清零的 traffic_total。
+// 日、月、累计表均可按主键查找。一次查询读取同一份数据库快照。
+const trafficQuery = `SELECT s.id, COALESCE(d.rx,0), COALESCE(d.tx,0),
+       COALESCE(m.rx,0), COALESCE(m.tx,0), COALESCE(t.rx,0), COALESCE(t.tx,0)
+  FROM servers s
+  LEFT JOIN traffic_daily d ON d.node_id=s.id AND d.day=?
+  LEFT JOIN traffic_monthly m ON m.node_id=s.id AND m.month=?
+  LEFT JOIN traffic_total t ON t.node_id=s.id`
+
+func scanTraffic(row interface{ Scan(...any) error }) (string, model.Traffic, error) {
+	var id string
+	var t model.Traffic
+	err := row.Scan(&id, &t.RxToday, &t.TxToday, &t.RxMonth, &t.TxMonth, &t.RxTotal, &t.TxTotal)
+	return id, t, err
+}
+
+func (s *Store) TrafficForNode(id string, now time.Time) (model.Traffic, error) {
+	_, t, err := scanTraffic(s.db.QueryRow(trafficQuery+" WHERE s.id=?",
+		now.Format("2006-01-02"), now.Format("2006-01"), id))
+	return t, err
+}
+
 func (s *Store) TrafficAll(today, month string) (map[string]model.Traffic, error) {
-	tmp := map[string]*model.Traffic{}
-	get := func(id string) *model.Traffic {
-		t, ok := tmp[id]
-		if !ok {
-			t = &model.Traffic{}
-			tmp[id] = t
-		}
-		return t
-	}
-
-	if err := s.collectTraffic(
-		`SELECT node_id, rx, tx FROM traffic_daily WHERE day = ?`, []any{today},
-		func(id string, rx, tx uint64) {
-			t := get(id)
-			t.RxToday, t.TxToday = rx, tx
-		}); err != nil {
-		return nil, err
-	}
-	if err := s.collectTraffic(
-		`SELECT node_id, rx, tx FROM traffic_monthly WHERE month = ?`, []any{month},
-		func(id string, rx, tx uint64) {
-			t := get(id)
-			t.RxMonth, t.TxMonth = rx, tx
-		}); err != nil {
-		return nil, err
-	}
-	if err := s.collectTraffic(
-		`SELECT node_id, rx, tx FROM traffic_total`, nil,
-		func(id string, rx, tx uint64) {
-			t := get(id)
-			t.RxTotal, t.TxTotal = rx, tx
-		}); err != nil {
-		return nil, err
-	}
-
-	out := make(map[string]model.Traffic, len(tmp))
-	for id, t := range tmp {
-		out[id] = *t
-	}
-	return out, nil
-}
-
-func (s *Store) collectTraffic(query string, args []any, fn func(id string, rx, tx uint64)) error {
-	rows, err := s.db.Query(query, args...)
+	rows, err := s.db.Query(trafficQuery, today, month)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer rows.Close()
+	out := make(map[string]model.Traffic)
 	for rows.Next() {
-		var id string
-		var rx, tx int64
-		if err := rows.Scan(&id, &rx, &tx); err != nil {
-			return err
+		id, t, err := scanTraffic(rows)
+		if err != nil {
+			return nil, err
 		}
-		fn(id, uint64(rx), uint64(tx))
+		out[id] = t
 	}
-	return rows.Err()
+	return out, rows.Err()
 }

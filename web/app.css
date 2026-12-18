@@ -905,6 +905,11 @@ html:has(.node-page) { scrollbar-gutter: stable; }
 }
 
 
+.history-note {
+  font: var(--md-sys-typescale-body-small);
+  color: var(--md-sys-color-on-surface-variant);
+}
+
 .history-empty {
   margin: 0;
   padding: 28px 0;
