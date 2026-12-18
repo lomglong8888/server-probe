@@ -1,0 +1,21 @@
+# 构建产物
+/dist/
+
+# 本地编译工具链、模块缓存与构建缓存
+/buildenv/
+
+# 运行时数据、日志与临时脚本
+/tmp/
+*.db
+*.db-shm
+*.db-wal
+*.log
+
+# 评审截图与临时分享包
+/.screenshots/
+/.trae-html-share-packages/
+
+# 编辑器与系统文件
+.DS_Store
+.idea/
+.vscode/

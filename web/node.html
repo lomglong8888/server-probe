@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>服务器详情 · Server Probe</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="stylesheet" href="app.css">
+</head>
+<body class="node-page">
+  <header class="app-bar app-bar--node">
+    <div class="app-bar__lead">
+      <a class="icon-btn" href="/" aria-label="返回总览" title="返回总览">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor"
+             stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12H4m7-7-7 7 7 7"/></svg>
+      </a>
+      <div class="app-bar__text">
+        <h1 class="app-bar__title" id="node-title">服务器详情</h1>
+        <p class="app-bar__sub" id="node-subtitle">加载中…</p>
+      </div>
+    </div>
+  </header>
+
+  <main class="page detail" id="detail" hidden>
+    <section class="card detail-card" id="current-card">
+      <div class="card__head">
+        <span class="panel-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M2 12h4l3-8 5 16 3-8h5"/></svg>
+        </span>
+        <div class="card__title">
+          <h2 class="card__name">实时状态</h2>
+          <p class="card__sub" id="node-cpu" hidden></p>
+          <p class="card__sub" id="node-os"></p>
+        </div>
+        <div class="node-statuses" role="status">
+          <span class="node-status" title="节点状态" hidden><span class="dot"></span><span id="node-status"></span></span>
+          <span class="status-pill" id="conn-pill" title="与主控的连接">
+            <span class="status-dot"></span><span id="conn-text">连接中</span>
+          </span>
+        </div>
+      </div>
+      <div class="chip-row" id="node-chips"></div>
+      <div class="gauges" id="node-gauges">
+        <div class="gauge" data-k="cpu">
+          <svg viewBox="0 0 88 88" aria-hidden="true">
+            <circle class="track" cx="44" cy="44" r="36"></circle>
+            <circle class="bar" cx="44" cy="44" r="36" stroke-dasharray="226.2" stroke-dashoffset="226.2"></circle>
+          </svg>
+          <div class="gauge__val">0<span>%</span></div>
+          <div class="gauge__label">处理器</div>
+          <div class="gauge__info"></div>
+        </div>
+        <div class="gauge" data-k="mem">
+          <svg viewBox="0 0 88 88" aria-hidden="true">
+            <circle class="track" cx="44" cy="44" r="36"></circle>
+            <circle class="bar" cx="44" cy="44" r="36" stroke-dasharray="226.2" stroke-dashoffset="226.2"></circle>
+          </svg>
+          <div class="gauge__val">0<span>%</span></div>
+          <div class="gauge__label">内存</div>
+          <div class="gauge__info"></div>
+        </div>
+        <div class="gauge" data-k="disk">
+          <svg viewBox="0 0 88 88" aria-hidden="true">
+            <circle class="track" cx="44" cy="44" r="36"></circle>
+            <circle class="bar" cx="44" cy="44" r="36" stroke-dasharray="226.2" stroke-dashoffset="226.2"></circle>
+          </svg>
+          <div class="gauge__val">0<span>%</span></div>
+          <div class="gauge__label">磁盘</div>
+          <div class="gauge__info"></div>
+        </div>
+      </div>
+      <div class="io-grid">
+        <div class="io"><span class="io__label">网络下行</span><span class="io__val" data-k="rx">–</span></div>
+        <div class="io"><span class="io__label">网络上行</span><span class="io__val" data-k="tx">–</span></div>
+        <div class="io"><span class="io__label">磁盘读取</span><span class="io__val" data-k="ior">–</span></div>
+        <div class="io"><span class="io__label">磁盘写入</span><span class="io__val" data-k="iow">–</span></div>
+      </div>
+      <div class="mounts">
+        <div class="mount-trigger">
+          <span id="mount-summary">磁盘分区</span>
+        </div>
+        <div class="mount-panel" id="mount-panel">
+          <div class="mount-clip">
+            <div class="mount-list" id="mount-list"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel panel--history">
+      <header class="panel__head">
+        <h2 class="panel__title">
+          <span class="panel-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><path d="M3 4v16h18M6 14l5-5 4 3 6-7"/></svg>
+          </span>
+          历史趋势
+        </h2>
+        <div class="segmented" id="range-tabs" role="group" aria-label="时间范围">
+          <span class="range-indicator" aria-hidden="true"></span>
+          <button type="button" aria-pressed="true" data-range="1h" class="is-selected">1 小时</button>
+          <button type="button" aria-pressed="false" data-range="6h">6 小时</button>
+          <button type="button" aria-pressed="false" data-range="24h">24 小时</button>
+          <button type="button" aria-pressed="false" data-range="7d">7 天</button>
+          <button type="button" aria-pressed="false" data-range="30d">30 天</button>
+        </div>
+      </header>
+      <div class="history-empty" id="history-empty" hidden>该时间段暂无历史采样数据</div>
+      <div class="charts" id="history-charts">
+        <div class="chart-card">
+          <div class="chart-card__head">
+            <h3>处理器 / 内存</h3>
+            <div class="chart__legend">
+              <span><i class="legend-dot" style="background:var(--md-sys-color-primary)"></i>处理器</span>
+              <span><i class="legend-dot" style="background:var(--md-sys-color-tertiary)"></i>内存</span>
+            </div>
+          </div>
+          <canvas id="chart-main" role="img" aria-label="处理器与内存历史曲线"></canvas>
+        </div>
+        <div class="chart-card">
+          <div class="chart-card__head">
+            <h3>网络速率</h3>
+            <div class="chart__legend">
+              <span><i class="legend-dot" style="background:var(--md-sys-color-primary)"></i>下行</span>
+              <span><i class="legend-dot" style="background:var(--md-sys-color-tertiary)"></i>上行</span>
+            </div>
+          </div>
+          <canvas id="chart-net" role="img" aria-label="网络速率历史曲线"></canvas>
+        </div>
+        <div class="chart-card">
+          <div class="chart-card__head"><h3>温度</h3></div>
+          <canvas id="chart-temp" role="img" aria-label="温度历史曲线"></canvas>
+        </div>
+        <div class="chart-card">
+          <div class="chart-card__head"><h3>磁盘使用率</h3></div>
+          <canvas id="chart-disk" role="img" aria-label="磁盘使用率历史曲线"></canvas>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel traffic-panel">
+      <header class="panel__head">
+        <h2 class="panel__title">
+          <span class="panel-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 10h18M8 15h2"/></svg>
+          </span>
+          每日流量
+          <span class="traffic-period">近 30 天</span>
+        </h2>
+        <div class="traffic-readout" hidden>
+          <time></time>
+          <span><i class="legend-dot"></i>下行 <b data-k="rx"></b></span>
+          <span><i class="legend-dot"></i>上行 <b data-k="tx"></b></span>
+        </div>
+      </header>
+      <canvas id="traffic-days" tabindex="0" role="slider" aria-valuemin="0" aria-label="每日流量上下行折线图" hidden></canvas>
+      <p class="history-empty">加载中…</p>
+    </section>
+
+    <section class="panel traffic-panel">
+      <header class="panel__head">
+        <h2 class="panel__title">
+          <span class="panel-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 10h18M8 14h1m3 0h1m3 0h1M8 17h1m3 0h1m3 0h1"/></svg>
+          </span>
+          每月流量
+          <span class="traffic-period">近 12 个月</span>
+        </h2>
+        <div class="traffic-readout" hidden>
+          <time></time>
+          <span><i class="legend-dot"></i>下行 <b data-k="rx"></b></span>
+          <span><i class="legend-dot"></i>上行 <b data-k="tx"></b></span>
+        </div>
+      </header>
+      <canvas id="traffic-months" tabindex="0" role="slider" aria-valuemin="0" aria-label="每月流量上下行折线图" hidden></canvas>
+      <p class="history-empty">加载中…</p>
+    </section>
+  </main>
+
+  <section class="empty" id="not-found" hidden>
+    <h2 class="empty__title">未找到该服务器</h2>
+    <p class="empty__desc">该节点可能已被删除，或链接中的节点 ID 不正确。</p>
+    <a class="btn btn--filled" href="/">返回总览</a>
+  </section>
+
+  <script src="chart.js"></script>
+  <script src="node.js"></script>
+</body>
+</html>

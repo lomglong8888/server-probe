@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>管理后台 · 服务器探针</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="admin.css">
+</head>
+<body>
+  <header class="app-bar">
+    <div class="app-bar__lead">
+      <div class="app-bar__logo" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 3l7 3v6c0 4.4-3 7.6-7 9-4-1.4-7-4.6-7-9V6l7-3z"/>
+          <path d="M9 12l2 2 4-4"/>
+        </svg>
+      </div>
+      <div class="app-bar__text">
+        <h1 class="app-bar__title">管理后台</h1>
+      </div>
+    </div>
+    <div class="app-bar__trail">
+      <a class="link-btn" href="/">监控面板</a>
+      <button class="link-btn" id="logout-btn" type="button" hidden>退出</button>
+    </div>
+  </header>
+
+  <main class="page">
+    <!-- 首次初始化 -->
+    <section class="auth" id="setup-view" hidden>
+      <form class="auth-card" id="setup-form">
+        <h2 class="auth-title">初始化管理员</h2>
+        <p class="auth-desc">首次使用请设置管理员账号，密码加盐哈希后存入 SQLite。</p>
+        <label class="field">
+          <span class="field__label">用户名</span>
+          <input class="field__input" id="setup-user" value="admin" autocomplete="username" required minlength="2">
+        </label>
+        <label class="field">
+          <span class="field__label">密码（至少 6 位）</span>
+          <input class="field__input" id="setup-pass" type="password" autocomplete="new-password" required minlength="6">
+        </label>
+        <label class="field">
+          <span class="field__label">确认密码</span>
+          <input class="field__input" id="setup-pass2" type="password" autocomplete="new-password" required minlength="6">
+        </label>
+        <button class="btn btn--filled" type="submit">创建并登录</button>
+        <p class="form-msg" id="setup-msg" role="status"></p>
+      </form>
+    </section>
+
+    <!-- 登录 -->
+    <section class="auth" id="login-view" hidden>
+      <form class="auth-card" id="login-form">
+        <h2 class="auth-title">管理员登录</h2>
+        <p class="auth-desc">登录后可添加、删除被监控服务器。</p>
+        <label class="field">
+          <span class="field__label">用户名</span>
+          <input class="field__input" id="login-user" autocomplete="username" required>
+        </label>
+        <label class="field">
+          <span class="field__label">密码</span>
+          <input class="field__input" id="login-pass" type="password" autocomplete="current-password" required>
+        </label>
+        <button class="btn btn--filled" type="submit">登录</button>
+        <p class="form-msg" id="login-msg" role="status"></p>
+      </form>
+    </section>
+
+    <!-- 管理面板 -->
+    <section id="panel-view" hidden>
+      <div class="grid-2">
+        <section class="panel">
+          <h2 class="panel__title">添加服务器</h2>
+          <p class="panel__desc">添加后生成专属密钥，agent 必须携带该密钥才能上报。</p>
+          <form id="add-form">
+            <label class="field">
+              <span class="field__label">节点 ID（字母/数字/.-_，agent 的 -id）</span>
+              <input class="field__input" id="add-id" placeholder="web-01" required pattern="[A-Za-z0-9._\-]{1,64}">
+            </label>
+            <label class="field">
+              <span class="field__label">显示名称（可选）</span>
+              <input class="field__input" id="add-name" placeholder="北京 · Web 01">
+            </label>
+            <button class="btn btn--filled" type="submit">添加服务器</button>
+            <p class="form-msg" id="add-msg" role="status"></p>
+          </form>
+        </section>
+
+        <section class="panel">
+          <h2 class="panel__title">账号安全</h2>
+          <p class="panel__desc">管理员登录状态保存在内存中，主控重启需重新登录。</p>
+          <form id="pass-form">
+            <label class="field">
+              <span class="field__label">当前密码</span>
+              <input class="field__input" id="pass-old" type="password" autocomplete="current-password" required>
+            </label>
+            <label class="field">
+              <span class="field__label">新密码（至少 6 位）</span>
+              <input class="field__input" id="pass-new" type="password" autocomplete="new-password" required minlength="6">
+            </label>
+            <button class="btn btn--tonal" type="submit">修改密码</button>
+            <p class="form-msg" id="pass-msg" role="status"></p>
+          </form>
+        </section>
+      </div>
+
+      <section class="panel panel--wide servers" aria-labelledby="srv-heading">
+        <header class="servers__header">
+          <h2 class="panel__title" id="srv-heading">服务器列表</h2>
+          <div class="servers__filters" role="group" aria-label="按节点状态筛选" hidden>
+            <button type="button" data-filter="all" aria-pressed="true">全部 <span id="srv-count"></span></button>
+            <button type="button" data-filter="online" aria-pressed="false">在线 <span></span></button>
+            <button type="button" data-filter="offline" aria-pressed="false">离线 <span></span></button>
+            <button type="button" data-filter="pending" aria-pressed="false">待接入 <span></span></button>
+          </div>
+        </header>
+        <div class="servers__columns" aria-hidden="true" hidden>
+          <span>节点</span><span>状态</span><span>最近上报</span>
+          <span>主机与系统</span><span>密钥</span><span>操作</span>
+        </div>
+        <ul class="srv-list" id="srv-list" aria-label="服务器"></ul>
+        <p class="srv-empty" role="status" hidden></p>
+      </section>
+
+      <template id="server-row">
+        <li class="srv">
+          <div class="srv__name">
+            <a class="srv__link"></a>
+            <code class="srv__id"></code>
+          </div>
+          <span class="srv__state-label"></span>
+          <span class="srv__seen" title="最近上报"></span>
+          <div class="srv__system">
+            <span class="srv__host"></span><span class="srv__os"></span>
+          </div>
+          <button class="srv__key" type="button" data-act="copy" title="复制完整密钥">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+              <rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v10a1 1 0 0 0 1 1h1"/>
+            </svg>
+            <span>复制密钥</span><code></code>
+          </button>
+          <div class="srv__actions">
+            <button class="icon-btn" type="button" data-act="rename" title="修改显示名称">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4l10-10-4-4L4 16v4zM13 6l4 4"/></svg>
+            </button>
+            <button class="icon-btn icon-btn--danger" type="button" data-act="del" title="删除服务器">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13"/></svg>
+            </button>
+          </div>
+        </li>
+      </template>
+
+      <section class="panel panel--wide">
+        <h2 class="panel__title">agent 启动参数</h2>
+        <p class="panel__desc">在目标服务器上启动探针的常用参数，密钥可在上方服务器列表中点击复制。</p>
+        <code class="args-cmd">./probe-agent -server http://&lt;主控IP&gt;:&lt;端口&gt; -token &lt;节点密钥&gt; -id &lt;节点ID&gt; [-interval 5s] [-iface eth0,eth1] [-insecure]</code>
+        <div class="args-list">
+          <div class="args"><code>-server</code><span>主控上报地址，形如 <code>http://127.0.0.1:&lt;端口&gt;</code>，自动拼接 <code>/api/report</code></span></div>
+          <div class="args"><code>-token</code><span>后台为该节点生成的专属密钥（必填）</span></div>
+          <div class="args"><code>-id</code><span>节点 ID，默认使用主机名，需与后台登记一致</span></div>
+          <div class="args"><code>-interval</code><span>采集与上报间隔，默认 <code>5s</code>，最小 <code>1s</code></span></div>
+          <div class="args"><code>-iface</code><span>只统计指定网卡，多张用逗号分隔（如 <code>eth0,eth1</code>）；留空统计全部网卡（跳过 <code>lo</code>）</span></div>
+          <div class="args"><code>-insecure</code><span>忽略 TLS 证书校验，自签证书场景使用</span></div>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <dialog class="dialog" id="key-dialog">
+    <h2 class="dialog__title">服务器已添加</h2>
+    <p class="dialog__desc">在目标服务器上用下面的命令启动 agent（密钥即 <code>-token</code>）：</p>
+    <code class="key-box" id="key-text"></code>
+    <div class="dialog__actions">
+      <button class="btn btn--text" type="button" id="copy-cmd">复制命令</button>
+      <button class="btn btn--filled" type="button" id="close-dialog">完成</button>
+    </div>
+  </dialog>
+
+  <div class="toast" id="toast" hidden></div>
+
+  <script src="admin.js"></script>
+</body>
+</html>
