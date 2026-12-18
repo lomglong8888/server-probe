@@ -642,3 +642,7 @@ sqlite3 data/nodes.db ".backup 'backup/nodes-$(date +%F).db'"
 - 多用户与只读角色、API Token 访问
 - 节点分组、标签与批量导入
 - 主控侧指标聚合缓存（当前 `/api/state` 每次查一次流量汇总）
+
+## 许可
+
+本项目基于 [MIT License](LICENSE) 开源。
