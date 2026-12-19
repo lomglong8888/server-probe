@@ -41,8 +41,9 @@ type Record struct {
 
 // Store 封装 SQLite 读写。
 type Store struct {
-	db *sql.DB
-	mu sync.Mutex
+	db          *sql.DB
+	mu          sync.Mutex
+	lastCompact map[string]int64 // 每个节点上次成功归档的时间，由 mu 保护
 }
 
 const schema = `
@@ -180,7 +181,7 @@ func Open(path string) (*Store, error) {
 
 	now := time.Now()
 	// 升级及重启时先汇总已有采样，再加载节点历史。
-	store := &Store{db: db}
+	store := &Store{db: db, lastCompact: make(map[string]int64)}
 	if err := store.compactAll(now); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("汇总历史采样: %w", err)
@@ -266,15 +267,26 @@ func (s *Store) Save(snap model.Snapshot, p model.Point, parts []TrafficSlice) e
 		return err
 	}
 
-	if err := compactNode(tx, snap.ID, p.T); err != nil {
-		return err
+	// 每次上报仍立即提交。过期样本按分钟批量归档，避免反复修改同一个小时桶。
+	last, seen := s.lastCompact[snap.ID]
+	compact := !seen || p.T < last || p.T-last >= 60
+	if compact {
+		if err := compactNode(tx, snap.ID, p.T); err != nil {
+			return err
+		}
 	}
 	if len(parts) > 0 {
 		if err := addTraffic(tx, snap.ID, parts, time.Unix(p.T, 0)); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if compact {
+		s.lastCompact[snap.ID] = p.T
+	}
+	return nil
 }
 
 // LoadAll 仅恢复各节点的最新快照和上报时间。
@@ -423,7 +435,11 @@ func (s *Store) DeleteServer(id string) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	delete(s.lastCompact, id)
+	return nil
 }
 
 // RenameServer 修改指定节点的显示名称。

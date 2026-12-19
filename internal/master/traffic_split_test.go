@@ -17,6 +17,15 @@ func TestSplitTrafficByDay(t *testing.T) {
 		wantTx   []uint64
 	}{
 		{
+			name: "跨天大计数仍精确到字节",
+			prev: time.Date(2026, 12, 18, 23, 0, 0, 0, loc),
+			now:  time.Date(2026, 12, 19, 1, 0, 0, 0, loc),
+			rx:   1<<53 + 1, tx: 3,
+			wantDays: []string{"2026-12-18", "2026-12-19"},
+			wantRx:   []uint64{1<<52 + 1, 1 << 52},
+			wantTx:   []uint64{2, 1},
+		},
+		{
 			name:     "同一天短间隔",
 			prev:     time.Date(2026, 12, 18, 10, 0, 0, 0, loc),
 			now:      time.Date(2026, 12, 18, 10, 0, 5, 0, loc),

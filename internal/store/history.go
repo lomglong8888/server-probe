@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"slices"
 	"time"
@@ -51,7 +52,13 @@ func (s *Store) compactAll(now time.Time) error {
 
 // CompactIdle 补处理已停止上报的节点。活跃节点在 Save 时已完成归档。
 func (s *Store) CompactIdle(now time.Time) error {
-	return s.compactNodes(now, `SELECT id FROM nodes WHERE last_seen < ?`, now.Add(-time.Minute).Unix())
+	// 两个 EXISTS 走节点与时间的组合索引。没有到期数据时跳过写事务。
+	return s.compactNodes(now, `
+		SELECT id FROM nodes WHERE last_seen < ? AND (
+			EXISTS (SELECT 1 FROM samples WHERE node_id = nodes.id AND ts < ?)
+			OR EXISTS (SELECT 1 FROM samples_hourly WHERE node_id = nodes.id AND hour < ?)
+		)`, now.Add(-time.Minute).Unix(), now.Add(-rawRetention).Unix(),
+		now.Add(-hourlyRetention).Unix()/3600*3600)
 }
 
 func (s *Store) compactNodes(now time.Time, query string, args ...any) error {
@@ -102,6 +109,9 @@ func (s *Store) RecentHistory(nodeID string) ([]model.Point, error) {
 	defer rows.Close()
 	out := []model.Point{}
 	for rows.Next() {
+		if len(out) == 0 {
+			out = make([]model.Point, 0, 720)
+		}
 		var p model.Point
 		if err := rows.Scan(&p.T, &p.CPU, &p.Mem, &p.Disk, &p.Rx, &p.Tx, &p.Temp); err != nil {
 			return nil, err
@@ -114,7 +124,7 @@ func (s *Store) RecentHistory(nodeID string) ([]model.Point, error) {
 
 // History 合并小时汇总和近期原始采样。按原始样本数加权，避免同一时间桶中
 // 只有几次上报的片段与完整一小时占相同权重。没有数据的时段不补点。
-func (s *Store) History(nodeID string, from, to int64, maxPoints int) ([]model.Point, error) {
+func (s *Store) History(ctx context.Context, nodeID string, from, to int64, maxPoints int) ([]model.Point, error) {
 	if maxPoints <= 0 {
 		maxPoints = 480
 	}
@@ -122,7 +132,7 @@ func (s *Store) History(nodeID string, from, to int64, maxPoints int) ([]model.P
 		return nil, nil
 	}
 	bucket := max(int64(1), (to-from)/int64(maxPoints))
-	rows, err := s.db.Query(`
+	rows, err := s.db.QueryContext(ctx, `
 		WITH points(t, n, ts_sum, cpu, mem, disk, rx, tx, temp, temp_n, hourly) AS (
 			SELECT ts, 1, ts, cpu, mem, disk, rx, tx,
 			       CASE WHEN temp > 0 THEN temp ELSE 0 END, temp > 0, 0
@@ -143,6 +153,9 @@ func (s *Store) History(nodeID string, from, to int64, maxPoints int) ([]model.P
 	defer rows.Close()
 	out := []model.Point{}
 	for rows.Next() {
+		if len(out) == 0 {
+			out = make([]model.Point, 0, min(maxPoints, 720)+1)
+		}
 		var p model.Point
 		if err := rows.Scan(&p.T, &p.CPU, &p.Mem, &p.Disk, &p.Rx, &p.Tx, &p.Temp, &p.Hourly); err != nil {
 			return nil, err

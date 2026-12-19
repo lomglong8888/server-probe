@@ -2,6 +2,7 @@
 package proc
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
 	"math"
@@ -177,7 +178,15 @@ func rate(prev, cur uint64, elapsed float64) float64 {
 
 // readCPU 只读取 /proc/stat 的总体 cpu 行，不采集各核心占用。
 func readCPU() cpuTimes {
-	for _, line := range readLines("/proc/stat") {
+	file, err := os.Open("/proc/stat")
+	if err != nil {
+		return cpuTimes{}
+	}
+	defer file.Close()
+	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 256), bufio.MaxScanTokenSize)
+	for scanner.Scan() {
+		line := scanner.Text()
 		if !strings.HasPrefix(line, "cpu ") {
 			continue
 		}
@@ -264,8 +273,12 @@ func readMounts() []model.Mount {
 		if len(f) < 3 {
 			continue
 		}
-		dev, mp, fst := f[0], unescape(f[1]), f[2]
-		if !fsAllow[fst] || strings.HasPrefix(dev, "/dev/loop") || seen[mp] {
+		dev, fst := f[0], f[2]
+		if !fsAllow[fst] || strings.HasPrefix(dev, "/dev/loop") {
+			continue
+		}
+		mp := unescape(f[1])
+		if seen[mp] {
 			continue
 		}
 		seen[mp] = true
@@ -280,8 +293,8 @@ func readMounts() []model.Mount {
 		}
 		used := total - free
 		out = append(out, model.Mount{
-			Path:    mp,
-			FS:      fst,
+			Path:    strings.Clone(mp),
+			FS:      strings.Clone(fst),
 			Total:   total,
 			Used:    used,
 			Percent: round(float64(used)/float64(total)*100, 1),
@@ -304,16 +317,20 @@ func readMounts() []model.Mount {
 
 func memInfo() map[string]uint64 {
 	m := map[string]uint64{}
-	for _, line := range readLines("/proc/meminfo") {
-		f := strings.Fields(line)
-		if len(f) < 2 {
-			continue
+	for line := range strings.Lines(readFile("/proc/meminfo")) {
+		key, rest, _ := strings.Cut(line, ":")
+		switch key {
+		case "MemTotal", "MemAvailable", "SwapTotal", "SwapFree":
+			for field := range strings.FieldsSeq(rest) {
+				if v, err := strconv.ParseUint(field, 10, 64); err == nil {
+					m[key] = v * 1024
+				}
+				break
+			}
 		}
-		v, err := strconv.ParseUint(f[1], 10, 64)
-		if err != nil {
-			continue
+		if len(m) == 4 {
+			break
 		}
-		m[strings.TrimSuffix(f[0], ":")] = v * 1024
 	}
 	return m
 }
@@ -329,28 +346,47 @@ func readUptime() uint64 {
 
 // readTemp 返回所有 thermal zone 中的最高温度（摄氏度）及对应传感器名称。
 func readTemp() (float64, string) {
-	files, _ := filepath.Glob("/sys/class/thermal/thermal_zone*/temp")
+	const dir = "/sys/class/thermal"
+	files, _ := os.ReadDir(dir)
 	var best float64
-	var sensor string
-	for _, p := range files {
-		v, err := strconv.ParseFloat(strings.TrimSpace(readFile(p)), 64)
+	var bestPath string
+	for _, file := range files {
+		if !strings.HasPrefix(file.Name(), "thermal_zone") {
+			continue
+		}
+		p := filepath.Join(dir, file.Name(), "temp")
+		v, err := strconv.ParseFloat(readSensor(p), 64)
 		if err != nil {
 			continue
 		}
 		v /= 1000
 		if v > best && v < 150 {
 			best = v
-			sensor = strings.TrimSpace(readFile(filepath.Join(filepath.Dir(p), "type")))
+			bestPath = p
 		}
 	}
-	return round(best, 1), sensor
+	if bestPath == "" {
+		return 0, ""
+	}
+	return round(best, 1), readSensor(filepath.Join(filepath.Dir(bestPath), "type"))
+}
+
+// sysfs 文件标称大小通常为一页，温度和名称实际只占一行。
+func readSensor(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	line, _ := bufio.NewReaderSize(f, 128).ReadString('\n')
+	return strings.TrimSpace(line)
 }
 
 func cpuModel() string {
 	for _, line := range readLines("/proc/cpuinfo") {
 		if strings.HasPrefix(line, "model name") {
 			if _, v, ok := strings.Cut(line, ":"); ok {
-				return strings.TrimSpace(v)
+				return strings.Clone(strings.TrimSpace(v))
 			}
 		}
 	}
@@ -374,9 +410,10 @@ func osPrettyName() string {
 	return runtime.GOOS
 }
 
+var mountEscapes = strings.NewReplacer(`\040`, " ", `\011`, "\t", `\134`, `\`)
+
 func unescape(s string) string {
-	r := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\134`, `\`)
-	return r.Replace(s)
+	return mountEscapes.Replace(s)
 }
 
 func readFile(path string) string {

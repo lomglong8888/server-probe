@@ -8,9 +8,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io/fs"
 	"log"
-	"math"
+	"math/bits"
 	"net"
 	"net/http"
 	"regexp"
@@ -23,7 +22,6 @@ import (
 	"probe/internal/auth"
 	"probe/internal/model"
 	"probe/internal/store"
-	"probe/web"
 )
 
 const (
@@ -178,9 +176,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/admin/servers", s.requireAdmin(s.handleAdminServers))
 	mux.HandleFunc("/api/admin/server", s.requireAdmin(s.handleAdminServer))
 
-	mux.HandleFunc("/admin", s.serveAdmin)
-	mux.HandleFunc("/node", s.serveNode)
-	mux.Handle("/", http.FileServer(http.FS(web.FS)))
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { assets().ServeHTTP(w, r) })
+
 	return mux
 }
 
@@ -311,24 +308,37 @@ func trafficDelta(prev *nodeState, snap *model.Snapshot, now time.Time) []store.
 // 避免主控停机期间累积的流量在恢复时整笔记到恢复当天（跨月同理）。
 // prev 为零（首次上报）或区间非法时退化为整笔记到 now 当天。
 func splitTrafficByDay(prev, now time.Time, rx, tx uint64) []store.TrafficSlice {
-	if prev.IsZero() || !now.After(prev) {
+	prev, now = prev.Local(), now.Local()
+	// 同日上报无需计算时间占比。先统一为本地时间，避免时钟回拨时混用单调时间。
+	if prev.IsZero() || !now.After(prev) || (prev.Year() == now.Year() && prev.YearDay() == now.YearDay()) {
 		return []store.TrafficSlice{{Day: now.Format("2006-01-02"), Rx: rx, Tx: tx}}
 	}
-	prev, now = prev.Local(), now.Local()
-	total := now.Sub(prev).Seconds()
+	total := uint64(now.Sub(prev))
+	// 按累计时长四舍五入，乘法使用宽整数，避免浮点舍入丢失字节。
+	share := func(value, elapsed uint64) uint64 {
+		hi, lo := bits.Mul64(value, elapsed)
+		q, rem := bits.Div64(hi, lo, total)
+		if rem*2 >= total {
+			q++
+		}
+		return q
+	}
 
 	var out []store.TrafficSlice
 	var gotRx, gotTx uint64
-	var passed float64 // 已累计的秒数，用累计占比求差，保证拆分结果之和等于原值
 	for cur := prev; cur.Before(now); {
 		y, m, d := cur.Date()
 		next := time.Date(y, m, d+1, 0, 0, 0, 0, cur.Location())
-		if next.After(now) {
+		if !next.After(cur) {
+			// 部分时区的夏令时切换会跳过午夜，确保循环继续向前。
+			_, next = cur.ZoneBounds()
+		}
+		if next.IsZero() || !next.After(cur) || next.After(now) {
 			next = now
 		}
-		passed += next.Sub(cur).Seconds()
-		wantRx := uint64(math.Round(float64(rx) * passed / total))
-		wantTx := uint64(math.Round(float64(tx) * passed / total))
+		passed := uint64(next.Sub(prev))
+		wantRx := share(rx, passed)
+		wantTx := share(tx, passed)
 		if wantRx > gotRx || wantTx > gotTx {
 			out = append(out, store.TrafficSlice{
 				Day: cur.Format("2006-01-02"),
@@ -463,12 +473,27 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 		pts, err = s.db.RecentHistory(id)
 	} else {
 		now := time.Now().Unix()
-		pts, err = s.db.History(id, now-int64(dur.Seconds()), now, 480)
+		pts, err = s.db.History(r.Context(), id, now-int64(dur.Seconds()), now, 480)
 		// 前端以主控时间作为曲线右端，避免客户端时钟偏差影响缺口判断。
 		w.Header().Set("X-Server-Now", strconv.FormatInt(now, 10))
 	}
 	if err != nil {
 		httpErr(w, http.StatusInternalServerError, "读取历史失败")
+		return
+	}
+	// 历史曲线通常有数百个点。小响应直接返回，避免无谓压缩。
+	w.Header().Add("Vary", "Accept-Encoding")
+	if len(pts) >= 32 && acceptsGzip(r) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Encoding", "gzip")
+		data, err := json.Marshal(pts)
+		if err != nil {
+			w.Header().Del("Content-Encoding")
+			httpErr(w, http.StatusInternalServerError, "编码历史失败")
+			return
+		}
+		w.Write(gzipBytes(append(data, '\n')))
 		return
 	}
 	writeJSON(w, pts)
@@ -519,29 +544,6 @@ func (s *Server) handleTraffic(w http.ResponseWriter, r *http.Request) {
 }
 
 /* ---------------- 管理员会话 ---------------- */
-
-func (s *Server) serveAdmin(w http.ResponseWriter, r *http.Request) {
-	s.serveHTML(w, r, "admin.html")
-}
-
-func (s *Server) serveNode(w http.ResponseWriter, r *http.Request) {
-	s.serveHTML(w, r, "node.html")
-}
-
-func (s *Server) serveHTML(w http.ResponseWriter, r *http.Request, name string) {
-	base := "/" + strings.TrimSuffix(name, ".html")
-	if r.URL.Path != base && r.URL.Path != base+"/" {
-		http.NotFound(w, r)
-		return
-	}
-	b, err := fs.ReadFile(web.FS, name)
-	if err != nil {
-		httpErr(w, http.StatusInternalServerError, "页面缺失")
-		return
-	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Write(b)
-}
 
 func (s *Server) sessionUser(r *http.Request) (string, bool) {
 	c, err := r.Cookie(sidCookie)

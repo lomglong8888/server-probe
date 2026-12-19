@@ -17,7 +17,8 @@
 
   let currentRange = '1h';
   let historyPts = [];
-  let historySeq = 0;
+  let historyRequest = null;
+  let nodePending = false;
   let historyNow = 0;       // 服务端返回的时间轴右端（Unix 秒）
   let agentInterval = 5;    // 节点上报间隔（秒）
   let stopped = false;
@@ -303,10 +304,12 @@
       select(Math.max(0, Math.min(last, keys[e.key])));
     });
 
+    let pending = false;
     async function load() {
-      if (stopped) return;
+      if (stopped || pending) return;
+      pending = true;
       try {
-        const r = await fetch(`/api/traffic?id=${encodeURIComponent(nodeId)}&${query}`, { cache: 'no-store' });
+        const r = await fetch(`/api/traffic?id=${encodeURIComponent(nodeId)}&${query}`, { cache: 'no-store', signal: AbortSignal.timeout?.(30000) });
         if (!r.ok) throw new Error(r.status);
         const list = await r.json();
         const previous = points[selected]?.[field];
@@ -324,6 +327,8 @@
         draw();
       } catch (_) {
         if (!points.length) empty.textContent = '流量记录加载失败';
+      } finally {
+        pending = false;
       }
     }
     return { load, draw };
@@ -342,6 +347,7 @@
 
   function showNotFound() {
     stopped = true;
+    historyRequest?.abort();
     els.detail.hidden = true;
     els.notFound.hidden = false;
     els.title.textContent = '服务器不存在';
@@ -356,9 +362,10 @@
   }
 
   async function loadNode() {
-    if (stopped) return;
+    if (stopped || nodePending) return;
+    nodePending = true;
     try {
-      const r = await fetch(`/api/node?id=${encodeURIComponent(nodeId)}`, { cache: 'no-store' });
+      const r = await fetch(`/api/node?id=${encodeURIComponent(nodeId)}`, { cache: 'no-store', signal: AbortSignal.timeout?.(12000) });
       if (r.status === 404) {
         showNotFound();
         return;
@@ -370,23 +377,29 @@
       setConnection(true);
     } catch (_) {
       setConnection(false);
+    } finally {
+      nodePending = false;
     }
   }
 
   async function loadHistory(showLoading = false) {
-    if (stopped) return;
-    const seq = ++historySeq;
+    // 定时刷新等待上次请求结束，手动切换范围则立即取消旧请求。
+    if (stopped || (historyRequest && !showLoading)) return;
+    historyRequest?.abort();
+    const request = new AbortController();
+    historyRequest = request;
+    const timer = setTimeout(() => request.abort(), 30000);
     // 切换范围时保留旧图并轻微淡化，等新数据到达后一次性重绘，避免闪出空白
     if (showLoading) els.historyCharts.classList.add('is-loading');
     try {
       const r = await fetch(
         `/api/history?id=${encodeURIComponent(nodeId)}&range=${encodeURIComponent(currentRange)}`,
-        { cache: 'no-store' },
+        { cache: 'no-store', signal: request.signal },
       );
       if (!r.ok) return;
       const srvNow = Number(r.headers.get('X-Server-Now'));
       const pts = await r.json();
-      if (seq !== historySeq) return; // 丢弃过期响应
+      if (request.signal.aborted) return;
       if (srvNow > 0) historyNow = srvNow;
       historyPts = Array.isArray(pts) ? pts : [];
       els.historyNote.hidden = !historyPts.some(p => p.hourly);
@@ -394,7 +407,11 @@
     } catch (_) {
       /* 忽略单次失败 */
     } finally {
-      if (seq === historySeq) els.historyCharts.classList.remove('is-loading');
+      clearTimeout(timer);
+      if (request === historyRequest) {
+        historyRequest = null;
+        els.historyCharts.classList.remove('is-loading');
+      }
     }
   }
 

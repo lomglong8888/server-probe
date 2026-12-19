@@ -1,6 +1,8 @@
 package store
 
 import (
+	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -31,7 +33,7 @@ func saveSample(t *testing.T, s *Store, id string, ts int64, value, temp float64
 
 func readHistory(t *testing.T, s *Store, id string, from, to int64, limit int) []model.Point {
 	t.Helper()
-	points, err := s.History(id, from, to, limit)
+	points, err := s.History(t.Context(), id, from, to, limit)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,5 +168,37 @@ func TestRecentHistory(t *testing.T) {
 	empty, err := s.RecentHistory("b")
 	if err != nil || empty == nil || len(empty) != 0 {
 		t.Fatalf("empty node: %v, err=%v", empty, err)
+	}
+}
+
+func TestArchiveBatch(t *testing.T) {
+	s := openHistoryDB(t, ":memory:")
+	now := time.Now().Unix()
+	saveSample(t, s, "a", now-86400, 10, 0)
+	saveSample(t, s, "a", now, 20, 0)
+	saveSample(t, s, "a", now+5, 30, 0)
+	// 采样已提交，刚越过 24h 的记录留到下一批处理。
+	if pts, err := s.RecentHistory("a"); err != nil || len(pts) != 3 || pts[2].CPU != 30 {
+		t.Fatalf("before batch: %v, %v", pts, err)
+	}
+	saveSample(t, s, "a", now+60, 40, 0)
+	pts := readHistory(t, s, "a", now-86400, now+60, 100000)
+	if len(pts) != 4 || !pts[0].Hourly || pts[0].CPU != 10 || pts[1].Hourly {
+		t.Fatalf("after batch: %v", pts)
+	}
+	if err := s.DeleteServer("a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.lastCompact["a"]; ok {
+		t.Fatal("deleted node kept archive state")
+	}
+}
+
+func TestCanceledHistory(t *testing.T) {
+	s := openHistoryDB(t, ":memory:")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := s.History(ctx, "demo", 1, 3601, 480); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled query: %v", err)
 	}
 }

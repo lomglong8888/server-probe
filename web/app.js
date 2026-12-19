@@ -223,8 +223,12 @@
     ref.ios.ior.textContent = fmtRate(n.io?.read_rate);
     ref.ios.iow.textContent = fmtRate(n.io?.write_rate);
 
-    ref.interval = Number(n.interval) || 5;
-    renderCardChart(ref);
+    // 曲线数据由历史接口单独更新，状态轮询只需处理采样间隔变化。
+    const interval = Number(n.interval) || 5;
+    if (ref.interval !== interval) {
+      ref.interval = interval;
+      renderCardChart(ref);
+    }
   }
 
   /* ---------------- 曲线绘制 ---------------- */
@@ -331,33 +335,37 @@
 
   /* ---------------- 数据拉取 ---------------- */
 
+  // 网络变慢时跳过重叠轮询，避免旧响应覆盖新状态。
+  let statePending = false;
   async function pollState() {
+    if (statePending) return;
+    statePending = true;
     try {
-      const r = await fetch('/api/state', { cache: 'no-store' });
+      const r = await fetch('/api/state', { cache: 'no-store', signal: AbortSignal.timeout?.(12000) });
       if (!r.ok) throw new Error(r.status);
       const data = await r.json();
       setConn(true);
       render(data.nodes || []);
     } catch (_) {
       setConn(false);
+    } finally {
+      statePending = false;
     }
   }
 
-  const historyInFlight = new Set();
-
   async function pollHistory(id) {
-    if (historyInFlight.has(id)) return;
-    historyInFlight.add(id);
+    const ref = cards.get(id);
+    if (!ref || ref.historyPending) return;
+    ref.historyPending = true;
     try {
       const r = await fetch(
         `/api/history?id=${encodeURIComponent(id)}&range=${HOME_RANGE}`,
-        { cache: 'no-store' },
+        { cache: 'no-store', signal: AbortSignal.timeout?.(30000) },
       );
       if (!r.ok) return;
       const srvNow = Number(r.headers.get('X-Server-Now'));
       const pts = await r.json();
-      const ref = cards.get(id);
-      if (!ref) return;
+      if (cards.get(id) !== ref) return; // 同 ID 节点可能已删除并重建
       if (srvNow > 0) ref.historyNow = srvNow;
       ref.pts = Array.isArray(pts) ? pts : [];
       ref.historyLoaded = true;
@@ -365,7 +373,7 @@
     } catch (_) {
       /* 忽略单次失败 */
     } finally {
-      historyInFlight.delete(id);
+      ref.historyPending = false;
     }
   }
 
@@ -404,7 +412,6 @@
 
 
   pollState();
-  pollHistoryAll();
   setInterval(pollState, POLL_STATE);
   setInterval(pollHistoryAll, POLL_HISTORY);
 
