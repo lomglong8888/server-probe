@@ -918,7 +918,7 @@ html:has(.node-page) { scrollbar-gutter: stable; }
   background: var(--md-sys-color-surface-container);
 }
 
-.chart-card:first-child { grid-column: 1 / -1; }
+.chart-card--wide { grid-column: 1 / -1; }
 
 .chart-card__head {
   display: flex;
