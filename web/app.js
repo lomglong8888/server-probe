@@ -187,8 +187,7 @@
       ? [n.host?.os, n.host?.kernel, n.host?.arch].filter(Boolean).join(' · ')
       : '已注册，等待 agent 首次上报';
 
-    const chips = [];
-    if ((n.name || '') !== n.id) chips.push(chip(`节点 ${n.id}`));
+    const chips = [chip(`节点 ${n.id}`)];
     if (!hasData) {
       chips.push(chip('尚未接入', 'chip--warn'));
     } else if (n.online) {

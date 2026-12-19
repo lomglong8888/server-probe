@@ -309,8 +309,6 @@
 }
 
 @media (max-width: 640px) {
-  .app-bar .link-btn { padding-inline: 8px; height: 44px; }
-  .app-bar__trail { gap: 0; }
   .args { grid-template-columns: 80px minmax(0, 1fr); overflow-wrap: anywhere; }
   .panel:not(.servers) { padding: 16px; }
 }

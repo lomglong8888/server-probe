@@ -157,22 +157,6 @@ body {
 
 .btn--sm { height: 32px; padding: 0 14px; font: var(--md-sys-typescale-label-medium); }
 
-.link-btn {
-  display: inline-flex;
-  align-items: center;
-  height: 34px;
-  padding: 0 14px;
-  border: 0;
-  border-radius: var(--md-sys-shape-corner-full);
-  background: transparent;
-  color: var(--md-sys-color-primary);
-  font: var(--md-sys-typescale-label-large);
-  text-decoration: none;
-  cursor: pointer;
-  transition: background var(--md-sys-motion-duration-short) linear;
-}
-.link-btn:hover { background: color-mix(in srgb, var(--md-sys-color-primary) 10%, transparent); }
-
 .field { display: flex; flex-direction: column; gap: 6px; }
 
 .field__label {
@@ -315,14 +299,14 @@ body {
   color: var(--md-sys-color-on-surface-variant);
   font: var(--md-sys-typescale-body-medium);
 }
-.app-bar__admin {
+.app-bar__action {
   align-self: center;
   gap: 8px;
   padding: 0 20px 0 16px;
   background: var(--md-sys-color-primary-container);
   color: var(--md-sys-color-on-primary-container);
 }
-.app-bar__admin:hover {
+.app-bar__action:hover {
   background: color-mix(in srgb, var(--md-sys-color-primary-container) 92%, var(--md-sys-color-on-primary-container));
 }
 
@@ -782,6 +766,7 @@ body {
   background: var(--md-sys-color-surface-container-low);
   text-align: center;
 }
+#empty > .btn { align-self: center; }
 .empty__icon {
   display: grid;
   place-items: center;
@@ -1109,7 +1094,7 @@ html:has(.node-page) { scrollbar-gutter: stable; }
   .app-bar--home .app-bar__sub span, .app-bar__refresh { display: none; }
   .app-bar--home .app-bar__trail { gap: 16px; }
   .app-bar--home .status-pill { font: var(--md-sys-typescale-label-medium); }
-  .app-bar__admin { height: 48px; }
+  .app-bar__action { height: 48px; }
   .nodes { grid-template-columns: 1fr; }
   .gauge svg, .gauge__val { max-width: 82px; }
   .card { padding: 16px; border-radius: var(--md-sys-shape-corner-large); }
@@ -1122,8 +1107,8 @@ html:has(.node-page) { scrollbar-gutter: stable; }
   .detail .segmented button { padding-inline: 7px; }
   .traffic-readout { gap: 6px; font-size: 11px; }
   .detail-card .gauge__info { font: var(--md-sys-typescale-label-small); }
-  .app-bar__admin { width: 48px; padding: 0; }
-  .app-bar__admin span { display: none; }
+  .app-bar__action { width: 48px; padding: 0; }
+  .app-bar__action span { display: none; }
 }
 
 @media (prefers-reduced-motion: reduce) {

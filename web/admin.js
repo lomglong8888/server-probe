@@ -161,7 +161,6 @@
     link.title = name;
     const id = $('.srv__id', row);
     id.textContent = id.title = server.id;
-    id.hidden = name === server.id;
     $('.srv__system', row).classList.toggle('is-empty', !server.host && !server.os);
     const host = $('.srv__host', row);
     const os = $('.srv__os', row);
