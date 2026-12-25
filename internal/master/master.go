@@ -58,6 +58,15 @@ type Server struct {
 	sessMu   sync.Mutex
 	sessions map[string]session
 	guard    map[string]*loginEntry
+
+	// 掉线提醒（ntfy）配置与已提醒节点。alerted 记录节点 ID 到已提醒时最后上报时间（Unix 秒）的映射，
+	// 并持久化到 settings 表，主控重启后不会对同一段离线重复提醒。
+	// notifyGen 在配置变更时递增，避免配置变更前发出的提醒在清空记录后又写回已提醒状态。
+	notifyMu   sync.RWMutex
+	notify     NotifyConfig
+	notifyGen  uint64
+	alerted    map[string]int64
+	ntfyClient *http.Client
 }
 
 type nodeState struct {
@@ -98,14 +107,36 @@ func New(opt Options) (*Server, error) {
 	}
 
 	s := &Server{
-		opt:      opt,
-		db:       db,
-		nodes:    map[string]*nodeState{},
-		sessions: map[string]session{},
-		guard:    map[string]*loginEntry{},
+		opt:        opt,
+		db:         db,
+		nodes:      map[string]*nodeState{},
+		sessions:   map[string]session{},
+		guard:      map[string]*loginEntry{},
+		alerted:    map[string]int64{},
+		ntfyClient: &http.Client{Timeout: ntfyTimeout},
 	}
 	for id, r := range recs {
 		s.nodes[id] = &nodeState{Snap: r.Snap, LastSeen: r.LastSeen}
+	}
+	if raw, err := db.Setting(notifySettingKey); err != nil {
+		log.Printf("读取掉线提醒配置失败: %v", err)
+	} else if raw != "" {
+		var cfg NotifyConfig
+		if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+			log.Printf("解析掉线提醒配置失败: %v", err)
+		} else if cfg, err = normalizeNotify(cfg); err != nil {
+			log.Printf("掉线提醒配置无效，已暂停提醒: %v", err)
+		} else {
+			s.notify = cfg
+		}
+	}
+	if raw, err := db.Setting(alertedSettingKey); err != nil {
+		log.Printf("读取已提醒记录失败: %v", err)
+	} else if raw != "" {
+		if err := json.Unmarshal([]byte(raw), &s.alerted); err != nil {
+			log.Printf("解析已提醒记录失败: %v", err)
+			s.alerted = map[string]int64{}
+		}
 	}
 
 	if opt.BootstrapPass != "" {
@@ -142,6 +173,7 @@ func New(opt Options) (*Server, error) {
 				if err := db.CompactIdle(now); err != nil {
 					log.Printf("归档离线节点采样失败: %v", err)
 				}
+				s.checkOffline(now)
 			}
 		}
 	})
@@ -175,6 +207,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/admin/password", s.requireAdmin(s.handleAdminPassword))
 	mux.HandleFunc("/api/admin/servers", s.requireAdmin(s.handleAdminServers))
 	mux.HandleFunc("/api/admin/server", s.requireAdmin(s.handleAdminServer))
+	mux.HandleFunc("/api/admin/notify", s.requireAdmin(s.handleAdminNotify))
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { assets().ServeHTTP(w, r) })
 
@@ -256,6 +289,7 @@ func (s *Server) add(snap model.Snapshot) error {
 	s.mu.Lock()
 	s.nodes[snap.ID] = &nodeState{Snap: snap, LastSeen: now}
 	s.mu.Unlock()
+	s.clearAlert(snap.ID) // 恢复上报后，下一次掉线需要重新提醒
 	return nil
 }
 
@@ -990,6 +1024,7 @@ func (s *Server) deleteAdminServer(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	delete(s.nodes, id)
 	s.mu.Unlock()
+	s.clearAlert(id)
 
 	log.Printf("管理员删除服务器 %s", id)
 	w.WriteHeader(http.StatusNoContent)

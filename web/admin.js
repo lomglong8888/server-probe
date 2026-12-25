@@ -82,6 +82,7 @@
   function enterPanel() {
     showView('panel');
     refreshServers();
+    loadNotify();
     clearInterval(pollTimer);
     pollTimer = setInterval(refreshServers, 5000);
   }
@@ -296,6 +297,43 @@
 
   $('#copy-cmd').addEventListener('click', () => copyText(agentCmd));
   $('#close-dialog').addEventListener('click', () => $('#key-dialog').close());
+
+  /* ---------------- 掉线提醒 ---------------- */
+
+  async function loadNotify() {
+    try {
+      const cfg = await api('/api/admin/notify');
+      $('#notify-enabled').checked = !!cfg.enabled;
+      $('#notify-server').value = cfg.server || '';
+      $('#notify-topic').value = cfg.topic || '';
+      $('#notify-token').value = cfg.token || '';
+      $('#notify-minutes').value = cfg.minutes || 20;
+    } catch (err) {
+      msg($('#notify-msg'), err.message, 'error');
+    }
+  }
+
+  $('#notify-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const out = $('#notify-msg');
+    try {
+      const cfg = await api('/api/admin/notify', {
+        method: 'POST',
+        body: JSON.stringify({
+          enabled: $('#notify-enabled').checked,
+          server: $('#notify-server').value.trim(),
+          topic: $('#notify-topic').value.trim(),
+          token: $('#notify-token').value.trim(),
+          minutes: Number($('#notify-minutes').value),
+        }),
+      });
+      $('#notify-server').value = cfg.server || '';
+      $('#notify-minutes').value = cfg.minutes || 20;
+      msg(out, '已保存', 'ok');
+    } catch (err) {
+      msg(out, err.message, 'error');
+    }
+  });
 
   /* ---------------- 修改密码 ---------------- */
 

@@ -6,6 +6,7 @@
 - 直接使用的外部模块：`modernc.org/sqlite`（纯 Go SQLite 驱动，无需 CGO）
 - 前端无框架、无 CDN、无构建步骤，全部资源 `go:embed` 进二进制
 - 产出两个静态二进制：`probe-master`（约 11 MB，含 SQLite 与前端）、`probe-agent`（约 6.7 MB）
+- 支持通过 ntfy 频道发送掉线提醒（默认离线超过 20 分钟）
 
 > 运行环境：agent 仅支持 Linux（依赖 `/proc`、`/sys`）；主控的目标平台还需受 SQLite 驱动支持。
 
@@ -24,11 +25,12 @@
 9. [认证与安全](#9-认证与安全)
 10. [指标采集实现](#10-指标采集实现)
 11. [周期流量统计](#11-周期流量统计)
-12. [黑白主题](#12-黑白主题)
-13. [前端实现](#13-前端实现)
-14. [构建与部署](#14-构建与部署)
-15. [已验证行为](#15-已验证行为)
-16. [已知限制与后续方向](#16-已知限制与后续方向)
+12. [掉线提醒（ntfy）](#12-掉线提醒ntfy)
+13. [黑白主题](#13-黑白主题)
+14. [前端实现](#14-前端实现)
+15. [构建与部署](#15-构建与部署)
+16. [已验证行为](#16-已验证行为)
+17. [已知限制与后续方向](#17-已知限制与后续方向)
 
 ---
 
@@ -79,6 +81,7 @@
 - 历史趋势固定保留最近 24 小时的原始采样，之前 29 天按小时保存均值。详情页支持 1h / 6h / 24h / 7d / 30d 查询。
 - 周期流量包括今日、本月、累计的上下行字节，以及按自然日和自然月统计的明细
 - 单管理员账号，使用 PBKDF2 存储密码哈希，会话保存在主控内存中
+- 掉线提醒：节点离线超过阈值（默认 20 分钟）后向 ntfy 频道推送提醒，后台可配置服务地址、频道、令牌与阈值
 - 主题：黑白主题，跟随访问者的系统明暗设置
 
 **前端**
@@ -102,6 +105,7 @@
 ├── internal/
 │   ├── auth/password.go         # PBKDF2-SHA256 口令哈希与校验
 │   ├── master/master.go         # 路由、白名单校验、会话、后台接口
+│   ├── master/notify.go         # ntfy 掉线提醒配置、定时检查与推送
 │   ├── model/model.go           # 主从共用数据结构（JSON 契约）
 │   ├── proc/collector.go        # /proc、/sys、statfs 采集与速率计算
 │   └── store/
@@ -149,7 +153,7 @@
 
 构建时关闭 CGO，依赖和编译缓存放在 `buildenv/`。修改 `web/` 后需要重新编译并重启主控，浏览器才能加载新的内嵌资源。
 
-> **旧版升级**　先[备份数据库](#145-备份)，再从启动脚本或 systemd 的 `ExecStart` 中移除已废止的 `-history` 和 `-retention`。继续传入这两个参数会导致启动失败。新版本首次启动会自动归档旧库中超过 24 小时的明细，只保留最近 30 天内的历史趋势。
+> **旧版升级**　先[备份数据库](#155-备份)，再从启动脚本或 systemd 的 `ExecStart` 中移除已废止的 `-history` 和 `-retention`。继续传入这两个参数会导致启动失败。新版本首次启动会自动归档旧库中超过 24 小时的明细，只保留最近 30 天内的历史趋势。
 
 ### 5.2 启动主控
 
@@ -161,7 +165,7 @@
 
 在本机访问 `http://127.0.0.1:9100/admin`，按提示创建管理员。网页要求用户名至少 2 个字符，密码至少 6 个字符。也可在首次启动时通过 `-admin-user` 和 `-admin-pass` 初始化。已有账号不会被这两个参数覆盖。
 
-远端节点无法直接访问主控的回环地址。可使用[反向代理](#144-反向代理建议)，或在可信内网将 `-listen` 改为主控的内网地址和端口后重启。
+远端节点无法直接访问主控的回环地址。可使用[反向代理](#154-反向代理建议)，或在可信内网将 `-listen` 改为主控的内网地址和端口后重启。
 
 ### 5.3 添加服务器并接入 agent
 
@@ -212,7 +216,7 @@
 
 ## 7. 数据模型（SQLite）
 
-开启 `journal_mode=WAL`、`synchronous=NORMAL`、`busy_timeout=5000`，连接池限制为单连接以串行化写入。运行中可能存在 `nodes.db-wal` 和 `nodes.db-shm`。建议使用 [SQLite 在线备份](#145-备份)。
+开启 `journal_mode=WAL`、`synchronous=NORMAL`、`busy_timeout=5000`，连接池限制为单连接以串行化写入。运行中可能存在 `nodes.db-wal` 和 `nodes.db-shm`。建议使用 [SQLite 在线备份](#155-备份)。
 
 ```sql
 -- 白名单
@@ -292,7 +296,7 @@ CREATE TABLE traffic_total (
   tx      INTEGER NOT NULL
 );
 
--- 键值配置（保留旧配置）
+-- 键值配置（offline_notify 保存掉线提醒配置，offline_alerted 保存已提醒记录）
 CREATE TABLE settings (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -397,6 +401,8 @@ CREATE TABLE settings (
 | POST | `/api/admin/servers` | 新增 `{id,name}`，返回含 `key` 的记录，冲突 409 |
 | PATCH / PUT | `/api/admin/server` | 修改显示名称 `{id,name}`，ID 也可通过查询参数传入。名称为 1～64 个字符 |
 | DELETE | `/api/admin/server?id=<节点ID>` | 删除服务器及其全部数据，204 |
+| GET | `/api/admin/notify` | 读取掉线提醒配置 `{enabled,server,topic,token,minutes}` |
+| POST / PUT | `/api/admin/notify` | 保存掉线提醒配置，字段校验失败返回 400，保存后立即生效并清空已提醒记录 |
 
 初始化或登录成功后，主控返回用户名并设置会话 Cookie。
 
@@ -501,7 +507,31 @@ DELETE FROM traffic_monthly WHERE node_id = ? AND month < ?;  -- 12 个月前
 
 ---
 
-## 12. 黑白主题
+## 12. 掉线提醒（ntfy）
+
+主控每分钟检查一次白名单内的节点：节点最近一次上报距今严格超过「离线超过」阈值（默认 20 分钟）且尚未提醒过时，向 ntfy 频道推送一条消息。消息通过 ntfy 的 JSON 发布接口 `POST <服务地址>` 发送，正文包含节点名称、ID、已离线分钟数和最后上报时间（主控本地时间），优先级为 4（高），标签为 `warning`。
+
+在管理后台「掉线提醒（ntfy）」面板或 `POST /api/admin/notify` 配置：
+
+| 字段 | 说明 |
+|---|---|
+| `enabled` | 是否启用掉线提醒 |
+| `server` | ntfy 服务地址，默认 `https://ntfy.sh`，自建服务填写自己的地址（可带路径前缀） |
+| `topic` | 频道名，1～64 个字母、数字、下划线或短横线；启用时必填 |
+| `token` | 访问令牌（可选），填写后以 `Authorization: Bearer <令牌>` 发送，用于受保护的频道 |
+| `minutes` | 离线阈值，1～1440 分钟，默认 20 |
+
+行为说明：
+
+- 只提醒已上报过、且离线超过阈值的节点；从未上报的「待接入」节点不会提醒。
+- 同一节点持续离线期间只提醒一次；恢复上报后再次离线会重新提醒。发送失败（网络错误或 ntfy 返回非 2xx）不标记已提醒，下一分钟重试。
+- 配置保存在 `settings` 表的 `offline_notify` 键中，已提醒记录保存在 `offline_alerted` 键中（节点 ID 到已提醒时最后上报时间的映射），重启后继续生效，同一段离线不会重复提醒。
+- 保存配置（含启用/停用、切换频道等）会清空已提醒记录，当前仍离线的节点将按新配置重新提醒。
+- 所有节点共用同一频道和阈值，暂不支持按节点单独配置。
+
+---
+
+## 13. 黑白主题
 
 首页、节点详情和管理后台自动跟随访问者的系统深浅色设置。旧的主题配置不再生效。
 
@@ -509,7 +539,7 @@ DELETE FROM traffic_monthly WHERE node_id = ? AND month < ?;  -- 12 个月前
 
 ---
 
-## 13. 前端实现
+## 14. 前端实现
 
 **文件分工**
 
@@ -541,14 +571,15 @@ DELETE FROM traffic_monthly WHERE node_id = ? AND month < ?;  -- 12 个月前
 - 登录 / 首次初始化 / 面板三态切换，会话失效（401）自动回到登录页
 - 服务器列表每 5 秒刷新，可按在线、离线和待接入筛选。桌面端按列显示，窄屏下每个节点一张卡片。点击节点名称查看详情，点击密钥复制，铅笔图标可修改显示名称（`PATCH /api/admin/server`），删除需二次确认。
 - 添加成功后弹窗给出完整 `probe-agent` 启动命令，可一键复制
+- 「掉线提醒（ntfy）」面板：进入后台时读取现有配置，可设置是否启用、ntfy 服务地址、频道、访问令牌与离线阈值（1～1440 分钟）
 
 页面使用 `aria-live` 提示状态变化，为键盘操作提供焦点样式，并响应 `prefers-reduced-motion` 偏好。
 
 ---
 
-## 14. 构建与部署
+## 15. 构建与部署
 
-### 14.1 工程内工具链
+### 15.1 工程内工具链
 
 `build.sh` 将二进制写入 `dist/`，将缓存放在以下目录。
 
@@ -561,7 +592,7 @@ buildenv/gopath    GOPATH
 
 如果系统已有满足 `go.mod` 要求的 Go，可直接执行 `./build.sh`。也可将适合当前构建平台的 Go 发行包解压到 `buildenv/`，确认 `buildenv/go/bin/go version` 可用。首次构建需要下载尚未缓存的依赖。
 
-### 14.2 交叉编译
+### 15.2 交叉编译
 
 ```bash
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 ./build.sh
@@ -569,7 +600,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 ./build.sh
 
 （`modernc.org/sqlite` 为纯 Go 实现，交叉编译无需 C 工具链。）
 
-### 14.3 systemd 示例
+### 15.3 systemd 示例
 
 将对应的二进制复制到 `/opt/probe/`。主控示例使用 `probe` 用户，请先确保该用户可以写入 `/opt/probe/data/`。示例中主控仅监听本机，由下一节的反向代理提供远程访问。请将 agent 示例中的域名、密钥和节点 ID 替换为实际值。
 
@@ -607,7 +638,7 @@ RestartSec=5
 WantedBy=multi-user.target
 ```
 
-### 14.4 反向代理（建议）
+### 15.4 反向代理（建议）
 
 主控本身只跑 HTTP。公网部署时建议由 Caddy/Nginx 终结 TLS：
 
@@ -619,7 +650,7 @@ probe.example.com {
 
 示例仅转发请求。对外开放前先完成管理员初始化，并按需限制管理页面和 `/api/admin/*` 的访问范围。
 
-### 14.5 备份
+### 15.5 备份
 
 ```bash
 mkdir -p backup
@@ -630,7 +661,7 @@ sqlite3 data/nodes.db ".backup 'backup/nodes-$(date +%F).db'"
 
 ---
 
-## 15. 已验证行为
+## 16. 已验证行为
 
 在项目根目录运行自动化检查。指定项目包可避开 `buildenv/` 下的 Go 工具链和依赖源码。
 
@@ -647,12 +678,13 @@ go vet ./cmd/... ./internal/... ./web
 | [traffic_split_test.go](internal/master/traffic_split_test.go) | 按自然日拆分、跨月、长间隔和拆分前后的收发总量 |
 | [report_test.go](internal/master/report_test.go) | 写入失败回滚、重启恢复、缺测补记、网卡变化、状态响应锁释放 |
 | [admin_test.go](internal/master/admin_test.go) | 登录计数、锁定与解除、修改密码后撤销其他会话、后台精简列表 |
+| [notify_test.go](internal/master/notify_test.go) | 掉线阈值边界、单次离线只提醒一次、恢复后重新提醒、失败重试、配置变更重置、ntfy 请求格式、后台配置接口校验、配置与已提醒记录重启持久化 |
 | [traffic_test.go](internal/store/traffic_test.go) | 月末保留与查询边界、白名单节点的近期均值 |
 | [collector_test.go](internal/proc/collector_test.go) | 网卡筛选、缺失和无效计数、零流量、网卡顺序变化 |
 
 自动化测试不覆盖浏览器交互。
 
-## 16. 已知限制与后续方向
+## 17. 已知限制与后续方向
 
 **部署与认证**
 
@@ -668,7 +700,8 @@ go vet ./cmd/... ./internal/... ./web
 
 **后续方向**
 
-- 支持自定义告警阈值、离线通知、节点分组和批量导入。
+- 支持更多告警方式（处理器/内存阈值、邮件、Webhook）、按节点单独配置通知、节点分组和批量导入。
+- 掉线提醒依赖主控能访问 ntfy 服务；已提醒记录随配置一起保存在 SQLite 中，主控重启后不会对同一段离线重复提醒。
 
 ## 许可
 

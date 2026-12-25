@@ -229,6 +229,36 @@
   .servers__header { gap: 10px; margin-bottom: 12px; }
 }
 
+/* 掉线提醒 */
+.panel .notify-form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+  gap: 14px 16px;
+  align-items: end;
+}
+.check-field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  font: var(--md-sys-typescale-body-medium);
+  cursor: pointer;
+}
+.check-field input {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--md-sys-color-primary);
+  cursor: pointer;
+}
+.notify-form__actions {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
 /* agent 启动参数 */
 .args-cmd {
   display: block;
