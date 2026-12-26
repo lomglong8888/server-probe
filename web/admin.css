@@ -232,31 +232,73 @@
 /* 掉线提醒 */
 .panel .notify-form {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
-  gap: 14px 16px;
-  align-items: end;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px 20px;
 }
-.check-field {
+.notify-header, .notify-form__actions {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.notify-header { margin-block: -8px -14px; }
+.notify-header .panel__title { margin: 0; }
+.notify-form .panel__desc { grid-column: 1 / -1; margin: 0; }
+.notify-switch {
   display: flex;
   align-items: center;
   gap: 8px;
   min-height: 44px;
-  font: var(--md-sys-typescale-body-medium);
+  font: var(--md-sys-typescale-label-medium);
   cursor: pointer;
 }
-.check-field input {
-  width: 18px;
-  height: 18px;
+.notify-switch input {
+  appearance: none;
   margin: 0;
-  accent-color: var(--md-sys-color-primary);
+  padding: 3px;
+  width: 40px;
+  height: 24px;
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: 20px;
+  background: var(--md-sys-color-surface-container);
   cursor: pointer;
+}
+.notify-switch input::before {
+  content: "";
+  display: block;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--md-sys-color-on-surface-variant);
+}
+.notify-switch input:checked {
+  border-color: var(--md-sys-color-primary);
+  background: var(--md-sys-color-primary);
+}
+.notify-switch input:checked::before {
+  transform: translateX(16px);
+  background: var(--md-sys-color-on-primary);
+}
+.notify-switch input:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
+.notify-form .field__input:not(:focus) {
+  background: var(--md-sys-color-surface-container);
+  border-color: var(--md-sys-color-outline-variant);
 }
 .notify-form__actions {
-  grid-column: 1 / -1;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 12px;
+  border-top: 1px solid var(--md-sys-color-outline-variant);
+  padding-top: 16px;
+}
+.notify-form__actions .form-msg { overflow-wrap: anywhere; }
+.notify-form__actions .btn { flex: none; }
+@media (max-width: 619px) {
+  .panel .notify-form { grid-template-columns: minmax(0, 1fr); }
+  .notify-form__actions { flex-direction: column; align-items: stretch; }
+  .notify-form__actions .form-msg:empty { display: none; }
+}
+@media (forced-colors: active) {
+  .notify-switch input { appearance: auto; }
+  .notify-switch input::before { display: none; }
 }
 
 /* agent 启动参数 */

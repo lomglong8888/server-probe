@@ -165,13 +165,15 @@
       </template>
 
       <section class="panel panel--wide" aria-labelledby="notify-heading">
-        <h2 class="panel__title" id="notify-heading">掉线提醒（ntfy）</h2>
-        <p class="panel__desc">节点离线超过设定时长后，向 ntfy 频道推送掉线提醒；节点恢复上报前只提醒一次，发送失败时每分钟重试。</p>
         <form id="notify-form" class="notify-form">
-          <label class="check-field">
-            <input type="checkbox" id="notify-enabled">
-            <span>启用掉线提醒</span>
-          </label>
+          <div class="notify-header">
+            <h2 class="panel__title" id="notify-heading">掉线提醒</h2>
+            <label class="notify-switch">
+              启用提醒
+              <input type="checkbox" role="switch" id="notify-enabled">
+            </label>
+          </div>
+          <p class="panel__desc">节点离线超过设定时长后，通过 ntfy 推送提醒。每次离线只提醒一次，发送失败时每分钟重试。</p>
           <label class="field">
             <span class="field__label">ntfy 服务地址</span>
             <input class="field__input" id="notify-server" placeholder="https://ntfy.sh" inputmode="url" autocomplete="off">
@@ -185,12 +187,12 @@
             <input class="field__input" id="notify-token" type="password" placeholder="tk_..." autocomplete="off">
           </label>
           <label class="field">
-            <span class="field__label">离线超过（分钟）</span>
+            <span class="field__label">离线时长（分钟）</span>
             <input class="field__input" id="notify-minutes" type="number" min="1" max="1440" step="1" value="20" required>
           </label>
           <div class="notify-form__actions">
-            <button class="btn btn--filled" type="submit">保存提醒设置</button>
             <p class="form-msg" id="notify-msg" role="status"></p>
+            <button class="btn btn--filled" type="submit">保存提醒设置</button>
           </div>
         </form>
       </section>
